@@ -35,7 +35,11 @@ function readEntry(name, from = name) {
   if (path.resolve(from) !== fs.realpathSync(from) || !fs.statSync(from).isFile()) {
     throw new Error('Source packaging requires regular files.');
   }
-  const data = fs.readFileSync(from);
+  // Vercel compacts its configuration in the build workspace. Restore the
+  // repository's formatting so the source ZIP matches local and CI builds.
+  const data = name === 'vercel.json'
+    ? Buffer.from(JSON.stringify(JSON.parse(fs.readFileSync(from, 'utf8')), null, 2) + '\n')
+    : fs.readFileSync(from);
   const text = data.toString('latin1');
   if (/(?:AIza[\w-]{33,}|AQ\.[\w-]{24,}|gh[pousr]_[\w]{28,}|github_pat_[\w]{26,}|sk-[\w-]{24,}|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:npm_|vercel_|vcp_)[\w-]{24,}|xox[baprs]-[\w-]{20,}|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\/(?:Users|home)\/[\w.-]+\/|[A-Za-z]:\\Users\\[^\\]+\\)/.test(text)) {
     throw new Error('Possible credential or local path. Inspect ' + name);
