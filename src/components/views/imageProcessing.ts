@@ -47,6 +47,10 @@ export async function startImageProcessing(inputs: Blob[]) {
   setProgress({ percent: 1, label: 'Checking\nmodel access' });
   setStage('processing_final');
   const current = beginLoad();
+  const controller = new AbortController();
+  const unsubscribe = useAppStore.subscribe(() => {
+    if (!current()) controller.abort();
+  });
   const showFrame = (blob: Blob, kind: ProgressFrame['kind'] = 'photo') => {
     if (current()) useAppStore.setState({ progressFrame: { blob, kind } });
   };
@@ -86,7 +90,7 @@ export async function startImageProcessing(inputs: Blob[]) {
       process: (masterBlob, index) => {
         showFrame(masterBlob);
         return buildSceneFromPhoto({
-          apiKey, masterBlob, active: current,
+          apiKey, masterBlob, active: current, signal: controller.signal,
           progressBase: fromTiles ? 55 : 20, onProgress: p => progress(index, p),
           onPass: (kind, blob) => showFrame(blob, kind),
         });
@@ -111,6 +115,7 @@ export async function startImageProcessing(inputs: Blob[]) {
     setStage(stage, { keepError: true });
     if (error instanceof GeminiAccessError && error.kind !== 'network') setApiModalOpen(true);
   } finally {
+    unsubscribe();
     ready.forEach(release);
   }
 }

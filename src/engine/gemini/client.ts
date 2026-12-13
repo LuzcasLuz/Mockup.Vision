@@ -107,11 +107,15 @@ export async function ensureGeminiAccess(apiKey: string): Promise<void> {
   if (!result.ok) throw new GeminiAccessError(result.kind, result.message);
 }
 
-async function postGenerateContentRest(apiKey: string, model: string, body: Record<string, any>, map = false): Promise<any> {
-  const key = apiKey.trim();
+function generateContentUrl(key: string, model: string) {
   const base =
     key && key === unverifiedVertexKey ? 'https://aiplatform.googleapis.com/v1/publishers/google' : API_BASE;
-  const resp = await fetch(`${base}/models/${encodeURIComponent(model)}:generateContent`, {
+  return `${base}/models/${encodeURIComponent(model)}:generateContent`;
+}
+
+async function postGenerateContentRest(apiKey: string, model: string, body: Record<string, any>): Promise<any> {
+  const key = apiKey.trim();
+  const resp = await fetch(generateContentUrl(key, model), {
     ...privateRequest,
     method: 'POST',
     signal: AbortSignal.timeout(300000),
@@ -123,7 +127,6 @@ async function postGenerateContentRest(apiKey: string, model: string, body: Reco
 
   // Never relay provider error bodies, status text or model echoes to the UI.
   if (!resp.ok) {
-    if (map && (resp.status === 400 || resp.status === 413)) throw await mapRejection(resp);
     const reason =
       resp.status === 429
         ? 'Google API quota or rate limit reached.'
@@ -451,6 +454,43 @@ async function mapRejection(response: Response) {
   return new MapRejection('Google rejected the map request without a recognized reason', status, 'settings');
 }
 
+const MAP_TIMEOUT_MS = 120_000;
+
+// Use one deadline for both Google endpoints, including the response body.
+// Aborting the browser's wait cannot guarantee cancellation of a paid generation.
+async function postMap(url: string, key: string, payload: object, signal?: AbortSignal) {
+  const body = JSON.stringify(payload);
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', stop, { once: true });
+  const timer = setTimeout(() => controller.abort(new DOMException('Map timeout', 'TimeoutError')), MAP_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      ...privateRequest, method: 'POST', signal: controller.signal, headers: googleHeaders(key, 'POST'), body,
+    });
+    if (!response.ok) {
+      if (response.status === 400 || response.status === 413) throw await mapRejection(response);
+      const reason = response.status === 429 ? 'Google map quota or rate limit reached'
+        : [401, 403].includes(response.status) ? 'Google denied map access. Check key and model permissions'
+        : 'Google map request failed';
+      throw new MapRejection(reason, response.status);
+    }
+    return await response.json();
+  } catch (error) {
+    const cause = controller.signal.reason ?? error;
+    if (cause instanceof Error && cause.name === 'TimeoutError')
+      throw new Error(`Google timed out after ${MAP_TIMEOUT_MS / 60_000} minutes. Retrying may incur another charge.`);
+    signal?.throwIfAborted();
+    if (error instanceof MapRejection) throw error;
+    if (error instanceof SyntaxError) throw new Error('Google returned an unreadable map response.');
+    throw new Error('No response from Google for this map. Check your network or browser restrictions.');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
 /** Perception values are data. Never retry an ambiguous request as a lossy photo edit. */
 export async function requestMap(
   apiKey: string,
@@ -458,67 +498,50 @@ export async function requestMap(
   prompt: string,
   cutout = false,
   imageSize: '2K' | '4K' = '2K',
-  compatible = false
+  compatible = false,
+  signal?: AbortSignal
 ) {
   const key = apiKey.trim();
+  signal?.throwIfAborted();
   const { base64, mimeType } = await blobToBase64(reference);
   let blob: Blob;
   const vertex = !!key && key === unverifiedVertexKey;
   // A user-initiated retry can also use generateContent for alpha maps.
   // TRANSPARENT guarantees PNG there. Opaque passes need an explicit PNG format.
   if (vertex || (compatible && cutout)) {
-    const result = await postGenerateContentRest(key, NANO_BANANA_MODEL, {
+    const result = await postMap(generateContentUrl(key, NANO_BANANA_MODEL), key, {
       contents: [{ role: 'user', parts: [{ inlineData: { data: base64, mimeType } }, { text: prompt }] }],
       generationConfig: {
         responseModalities: ['IMAGE'],
-        ...(!compatible && { thinkingConfig: { thinkingLevel: 'HIGH' } }),
+        ...(!compatible && { thinkingConfig: { thinkingLevel: 'MEDIUM' } }),
         imageConfig: {
           imageSize,
           ...(vertex && { imageOutputOptions: { mimeType: 'image/png' } }),
           ...(cutout ? { background: 'TRANSPARENT' } : {}),
         },
       },
-    }, true);
+    }, signal);
     const image = result?.candidates?.[0]?.content?.parts?.find(
       (p: any) => !p.thought && p.inlineData?.data
     )?.inlineData;
     if (!image) throw new Error('Google returned no map.');
     blob = base64ToBlob(image.data, image.mimeType);
   } else {
-    const response = await fetch(API_BASE + '/interactions', {
-      ...privateRequest,
-      method: 'POST',
-      signal: AbortSignal.timeout(300000),
-      headers: googleHeaders(key, 'POST'),
-      body: JSON.stringify({
-        model: NANO_BANANA_MODEL,
-        store: false,
-        input: [
-          { type: 'image', mime_type: mimeType, data: base64 },
-          { type: 'text', text: prompt },
-        ],
-        ...(!compatible && { generation_config: { thinking_level: 'high' } }),
-        response_format: {
-          type: 'image',
-          mime_type: 'image/png',
-          image_size: imageSize,
-          ...(cutout ? { background: 'transparent' } : {}),
-        },
-      }),
-    }).catch((error: unknown) => {
-      if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new Error('The Google map request timed out after 5 minutes. Retrying may incur another charge.');
-      }
-      throw new Error('No response from Google for this map. A browser restriction or network error may have blocked the request.');
-    });
-    if (!response.ok) {
-      if (response.status === 400 || response.status === 413) throw await mapRejection(response);
-      const reason = response.status === 429 ? 'Google map quota or rate limit reached'
-        : [401, 403].includes(response.status) ? 'Google denied map access. Check key and model permissions'
-        : 'Google map request failed';
-      throw new Error(reason + ' (HTTP ' + response.status + ').');
-    }
-    const result = (await response.json().catch(() => null)) as Interaction | null;
+    const result: Interaction | null = await postMap(API_BASE + '/interactions', key, {
+      model: NANO_BANANA_MODEL,
+      store: false,
+      input: [
+        { type: 'image', mime_type: mimeType, data: base64 },
+        { type: 'text', text: prompt },
+      ],
+      ...(!compatible && { generation_config: { thinking_level: 'medium' } }),
+      response_format: {
+        type: 'image',
+        mime_type: 'image/png',
+        image_size: imageSize,
+        ...(cutout ? { background: 'transparent' } : {}),
+      },
+    }, signal);
     const image = result && imageOutputs(result)?.find((p) => p.data && (!p.type || p.type === 'image'));
     if (!image?.data) throw new Error('Google returned no map.');
     blob = base64ToBlob(image.data, image.mime_type);

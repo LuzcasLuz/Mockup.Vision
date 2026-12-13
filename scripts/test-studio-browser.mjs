@@ -10,7 +10,7 @@ import { mapNames } from '../src/engine/layers.ts';
 import { releaseSceneUrls } from '../src/engine/project.ts';
 import { exportMockupArchive, importMockupProject } from '../src/engine/mockupArchive.ts';
 import { useAppStore } from '../src/store/useAppStore.ts';
-import { blobToBase64, blobToRgba, loadImageDimensions } from '../src/engine/imageUtils.ts';
+import { blobToBase64, blobToRgba, encodeBitmap, loadImageDimensions } from '../src/engine/imageUtils.ts';
 
 function expect(ok, message) {
   if (!ok) throw new Error(message);
@@ -296,6 +296,14 @@ export async function checkRejectedMapRetry() {
 }
 
 export async function checkOversizeMapRetry() {
+  const alpha = await createImageBitmap(await png(2048, 1280, ctx => fill(ctx, '#ffffff60')));
+  try {
+    const reference = await encodeBitmap(alpha, 2048, 'reference');
+    expect(reference.type === 'image/png' && (await blobToRgba(reference)).rgba[3] === 96,
+      'Compression flattened a transparent reference');
+  } finally {
+    alpha.close();
+  }
   const { masterBlob, maps } = await pageImages(4096);
   const orig = window.fetch;
   const calls = [], inputs = [];
@@ -314,7 +322,9 @@ export async function checkOversizeMapRetry() {
     const data = parts[0].data ?? parts[0].inlineData.data;
     if (['regions', 'mask', 'cutout'].includes(key)) {
       const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-      const { width } = await loadImageDimensions(new Blob([bytes], { type: 'image/png' }));
+      const type = parts[0].mime_type ?? parts[0].inlineData.mimeType;
+      expect(type === 'image/jpeg', 'Expected a compact 4K photo reference');
+      const { width } = await loadImageDimensions(new Blob([bytes], { type }));
       const size = payload.response_format?.image_size ?? payload.generationConfig.imageConfig.imageSize;
       inputs.push({ key, width, size });
       if (width > 2048) return Response.json({ error: { message: 'Request payload size exceeds the limit' } }, { status: 400 });

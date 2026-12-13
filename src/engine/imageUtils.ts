@@ -164,6 +164,16 @@ export async function blobToImageBitmap(blob: Blob): Promise<ImageBitmap> {
 }
 
 export async function blobToBase64(blob: Blob): Promise<{ base64: string; mimeType: string }> {
+  // Avoid building a second multi-megabyte binary string on the UI thread.
+  if (typeof FileReader !== 'undefined') {
+    const url = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(new Error('Could not read the image.'));
+      reader.readAsDataURL(blob);
+    });
+    return { base64: url.slice(url.indexOf(',') + 1), mimeType: blob.type || 'image/png' };
+  }
   const buf = await blob.arrayBuffer();
   const bytes = new Uint8Array(buf);
   let binary = '';
@@ -273,10 +283,15 @@ export async function createThumbnailBlob(sourceBlob: Blob, maxDim = 512): Promi
   }
 }
 
+// Blobs are immutable. A photo and its references are measured by several maps.
+const dimensions = new WeakMap<Blob, { width: number; height: number }>();
 export async function loadImageDimensions(blob: Blob): Promise<{ width: number; height: number }> {
+  const cached = dimensions.get(blob);
+  if (cached) return cached;
   const bmp = await blobToImageBitmap(blob);
   const dims = { width: bmp.width, height: bmp.height };
   bmp.close();
+  dimensions.set(blob, dims);
   return dims;
 }
 
@@ -355,7 +370,7 @@ export async function imagePixels(blob: Blob, maxSide = Infinity): Promise<Blob>
 }
 
 /** The caller owns the decoded pixels and may encode several sizes before closing them. */
-export async function encodeBitmap(bmp: ImageBitmap, maxSide = Infinity, format?: ImageEncodeOptions, minSide = 1) {
+export async function encodeBitmap(bmp: ImageBitmap, maxSide = Infinity, format?: ImageEncodeOptions | 'reference', minSide = 1) {
   const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
   const w = Math.max(minSide, Math.round(bmp.width * scale));
   const h = Math.max(minSide, Math.round(bmp.height * scale));
@@ -363,7 +378,19 @@ export async function encodeBitmap(bmp: ImageBitmap, maxSide = Infinity, format?
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Could not prepare a metadata-free image.');
   ctx.drawImage(bmp, 0, 0, w, h);
+  if (format === 'reference') {
+    // Compress only the photo sent to the model. Preserve transparent inputs.
+    format = { type: 'image/png' };
+    if (w * h >= 1_000_000) {
+      const { data } = ctx.getImageData(0, 0, w, h);
+      let i = 3;
+      while (i < data.length && data[i] === 255) i += 4;
+      if (i >= data.length) format = { type: 'image/jpeg', quality: 0.95 };
+    }
+  }
   // Large photographs need a bounded upload size. Keep artwork and masks lossless.
-  return canvas.convertToBlob(format ?? (Number.isFinite(maxSide) && w * h > 4_000_000
+  const blob = await canvas.convertToBlob(format ?? (Number.isFinite(maxSide) && w * h > 4_000_000
     ? { type: 'image/jpeg', quality: 0.97 } : { type: 'image/png' }));
+  dimensions.set(blob, { width: w, height: h });
+  return blob;
 }

@@ -19,7 +19,7 @@ import {
   buildWhitePlatePrompt,
   type StructuralAnalysis,
 } from './prompts';
-import { blobToRgba, loadImageDimensions, resizeBlobToMatch, rgbaToBlob, sliceBlobRects } from '../imageUtils';
+import { blobToImageBitmap, blobToRgba, encodeBitmap, loadImageDimensions, resizeBlobToMatch, rgbaToBlob, sliceBlobRects } from '../imageUtils';
 import { wasmEngine } from '../wasm/client';
 import type {
   AspectRatioOption,
@@ -217,8 +217,12 @@ const prompts = {
   black: buildBlackPlatePrompt,
 };
 async function reference(master: Blob, limit = 2048) {
-  const { rgba, width, height } = await blobToRgba(master, limit);
-  return rgbaToBlob(rgba, width, height, 'image/png');
+  const bitmap = await blobToImageBitmap(master);
+  try {
+    return await encodeBitmap(bitmap, limit, 'reference');
+  } finally {
+    bitmap.close();
+  }
 }
 
 const isMaskMap = (kind: MapKey) => kind === 'mask' || kind === 'cutout' || kind === 'regions';
@@ -227,18 +231,24 @@ const isMaskMap = (kind: MapKey) => kind === 'mask' || kind === 'cutout' || kind
 async function maskReference(master: Blob, small: Blob) {
   const { width, height } = await loadImageDimensions(master);
   if (Math.max(width, height) <= 2048) return small;
-  for (const limit of [4096, 3072, 2560]) {
-    const candidate = await reference(master, limit);
-    if (candidate.size <= 13_500_000) return candidate;
+  const bitmap = await blobToImageBitmap(master);
+  try {
+    for (const limit of [4096, 3072, 2560]) {
+      const candidate = await encodeBitmap(bitmap, limit, 'reference');
+      if (candidate.size <= 13_500_000) return candidate;
+    }
+    return small;
+  } finally {
+    bitmap.close();
   }
-  return small;
 }
 
 // Remember a rejected pass until an explicit retry. A reference that Google
 // accepted at a smaller size can be shared by the other passes on that photo.
 const recoveryByMaster = new WeakMap<Blob, Partial<Record<MapKey, 'compact' | 'settings'>>>();
 async function requestLayer(
-  key: string, src: Blob, prompt: string, kind: MapKey, master: Blob, resolution: '2K' | '4K'
+  key: string, src: Blob, prompt: string, kind: MapKey, master: Blob, resolution: '2K' | '4K',
+  signal?: AbortSignal
 ) {
   const plan = recoveryByMaster.get(master) ?? {};
   recoveryByMaster.set(master, plan);
@@ -249,7 +259,7 @@ async function requestLayer(
     input = await reference(src, Math.min(2048, Math.ceil(Math.max(width, height) * .75)));
   }
   try {
-    const result = await requestMap(key, input, prompt, kind === 'cutout' || kind === 'mask', resolution, !!retry);
+    const result = await requestMap(key, input, prompt, kind === 'cutout' || kind === 'mask', resolution, !!retry, signal);
     if (retry === 'compact' && isMaskMap(kind)) {
       plan.regions = plan.mask = plan.cutout = 'compact';
     }
@@ -274,21 +284,21 @@ async function requestLayer(
 
 async function fetchLayer(
   key: string, src: Blob, analysis: StructuralAnalysis, kind: MapKey,
-  master: Blob = src, onResponse?: (png: Blob) => void
+  master: Blob, options: { signal?: AbortSignal; onResponse?: (png: Blob) => void } = {}
 ) {
   const a = await loadImageDimensions(src);
   // Input compression limits should never lower the requested output resolution.
   const size = isMaskMap(kind) && master !== src ? await loadImageDimensions(master) : a;
   const resolution = isMaskMap(kind) && Math.max(size.width, size.height) > 2048 ? '4K' : '2K';
-  const blob = await requestLayer(key, src, prompts[kind](analysis), kind, master, resolution);
-  onResponse?.(blob);
+  const blob = await requestLayer(key, src, prompts[kind](analysis), kind, master, resolution, options.signal);
+  options.onResponse?.(blob);
   const b = await loadImageDimensions(blob);
   if (Math.abs((a.width * b.height) / (a.height * b.width) - 1) > (isMaskMap(kind) ? 0.005 : 0.025))
     throw new Error('Map framing differs from the photo.');
   if (kind === 'regions') {
     const { rgba, width, height } = await blobToRgba(blob);
     const { labels } = decodeRegions(rgba, analysis.surfaceCount);
-    analysis.placements!.forEach((p, i) => {
+    const bounds = analysis.placements!.map(p => {
       // Reject missing, swapped and grossly displaced IDs before paying for further maps.
       const xs = p.corners.map((c) => c[0]),
         ys = p.corners.map((c) => c[1]);
@@ -296,13 +306,17 @@ async function fetchLayer(
         x1 = ((Math.max(...xs) + 40) * width) / 1000;
       const y0 = ((Math.min(...ys) - 40) * height) / 1000,
         y1 = ((Math.max(...ys) + 40) * height) / 1000;
-      let total = 0,
-        inside = 0;
-      for (let k = 0; k < labels.length; k++)
-        if (labels[k] === i + 1) {
-          total++;
-          if (k % width >= x0 && k % width <= x1 && k / width >= y0 && k / width <= y1) inside++;
-        }
+      return { x0, y0, x1, y1, total: 0, inside: 0 };
+    });
+    // One pass over a 4K map, even when the photograph contains many faces.
+    for (let k = 0; k < labels.length; k++) {
+      if (!labels[k]) continue;
+      const face = bounds[labels[k] - 1];
+      face.total++;
+      const x = k % width, y = k / width;
+      if (x >= face.x0 && x <= face.x1 && y >= face.y0 && y <= face.y1) face.inside++;
+    }
+    bounds.forEach(({ inside, total }, i) => {
       if (inside < total * 0.7) throw new Error('Misaligned region ' + (i + 1) + '. Retry the surface map.');
     });
   }
@@ -315,6 +329,7 @@ interface SceneRequest {
   apiKey: string;
   masterBlob: Blob;
   active?: () => boolean;
+  signal?: AbortSignal;
   progressBase?: number;
   onPass?: (kind: MapKey, blob: Blob) => void;
   onProgress: (p: ProgressInfo) => void;
@@ -344,9 +359,10 @@ async function prepareScene(opts: SceneRequest): Promise<MockupScene> {
   checkActive(active);
   progress(0.02, 'Identifying surfaces');
   const ref = await reference(masterBlob);
-  let perception = inProgress.get(masterBlob);
-  if (!perception) {
-    checkActive(active);
+  checkActive(active);
+  async function identify(): Promise<Perception> {
+    const cached = inProgress.get(masterBlob);
+    if (cached) return cached;
     const analysis = normalizeAnalysis(
       await analyzeMockupStructureJson<StructuralAnalysis>({
         apiKey,
@@ -354,20 +370,30 @@ async function prepareScene(opts: SceneRequest): Promise<MockupScene> {
         prompt: buildStructureAnalysisPrompt(),
       })
     );
-    perception = { version: 1, analysis, maps: {}, errors: {} };
+    const perception: Perception = { version: 1, analysis, maps: {}, errors: {} };
     inProgress.set(masterBlob, perception);
+    return perception;
   }
+  // Prepare the large local reference during analysis. Only request another
+  // paid pass after the previous result has been validated.
+  // If the browser cannot allocate the larger canvas, reuse the smaller
+  // reference. Never strand an in-flight analysis or request it a second time.
+  const [perception, detail] = await Promise.all([identify(), maskReference(masterBlob, ref).catch(() => ref)]);
   const { analysis, maps, errors } = perception;
   checkActive(active);
   progress(0.12, 'Separating surfaces');
-  const detail = await maskReference(masterBlob, ref);
-  checkActive(active);
-  maps.regions ??= await fetchLayer(apiKey, detail, analysis, 'regions', masterBlob);
+  maps.regions ??= await fetchLayer(apiKey, detail, analysis, 'regions', masterBlob, {
+    signal: opts.signal,
+    onResponse: () => progress(0.17, 'Checking surfaces'),
+  });
   checkActive(active);
   opts.onPass?.('regions', maps.regions);
-  progress(0.19, 'Creating print mask');
   if (!maps.mask) {
-    const mask = await fetchLayer(apiKey, detail, analysis, 'mask', masterBlob);
+    progress(0.19, 'Creating print mask');
+    const mask = await fetchLayer(apiKey, detail, analysis, 'mask', masterBlob, {
+      signal: opts.signal,
+      onResponse: () => progress(0.23, 'Checking mask'),
+    });
     // A rejected response must not poison the retry cache.
     await readNativeMask(maps.regions, mask, analysis.surfaceCount);
     maps.mask = mask;
@@ -379,12 +405,15 @@ async function prepareScene(opts: SceneRequest): Promise<MockupScene> {
     analysis.placements!.some((p) => ['metallic', 'glass_screen', 'ceramic'].includes(p.material!));
   const requests = MAP_KEYS.filter((k) => !maps[k] && (k !== 'black' || glossy));
   let completed = 0;
+  progress(0.25, 'Preparing maps');
   async function collect() {
     while (requests.length) {
       if (active && !active()) return;
       const k = requests.shift()!;
       try {
-        maps[k] = await fetchLayer(apiKey, isMaskMap(k) ? detail : ref, analysis, k, masterBlob);
+        maps[k] = await fetchLayer(apiKey, isMaskMap(k) ? detail : ref, analysis, k, masterBlob, {
+          signal: opts.signal,
+        });
         delete errors[k];
         if (!active || active()) opts.onPass?.(k, maps[k]!);
       } catch (e) {
@@ -396,7 +425,7 @@ async function prepareScene(opts: SceneRequest): Promise<MockupScene> {
   await Promise.all([collect(), collect()]);
   checkActive(active);
   progress(0.75, 'Fitting the projection');
-  const result = await assembleLayers(() => assemble(masterBlob, perception!, undefined, active));
+  const result = await assembleLayers(() => assemble(masterBlob, perception, undefined, active));
   inProgress.delete(masterBlob);
   progress(1, 'Ready');
   return result;
@@ -598,7 +627,7 @@ export async function regenerateMap(apiKey: string, scene: MockupScene, key: Map
   const master = scene.layers.masterBlob;
   const ref = await reference(master);
   const blob = await fetchLayer(apiKey, isMaskMap(key) ? await maskReference(master, ref) : ref,
-    current.analysis, key, master, onResponse);
+    current.analysis, key, master, { onResponse });
   return rebuildMappedScene(scene, current, { key, blob });
 }
 

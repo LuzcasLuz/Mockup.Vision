@@ -8,7 +8,7 @@ const vite = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
-const original = { fetch, setTimeout };
+const original = { fetch, setTimeout, clearTimeout };
 const replies = [], calls = [], delays = [];
 const apiKey = 'fixture';
 const onProgress = () => {};
@@ -131,6 +131,7 @@ try {
   assert.equal(calls.length,1);
   assert.deepEqual(calls[0].headers, ['content-type', 'x-goog-api-key']);
   assert.equal(calls[0].body.store,false);
+  assert.equal(calls[0].body.generation_config.thinking_level, 'medium');
   assert.equal(calls[0].body.response_format.background,'transparent');
   assert.equal(calls[0].body.response_format.image_size,'2K');
   const maskPrompt = buildPrintableMaskPrompt({
@@ -155,6 +156,7 @@ try {
   assert.equal(calls.length, 1);
   assert.ok(calls[0].path.endsWith(':generateContent'));
   assert.equal(calls[0].body.contents[0].parts[1].text, maskPrompt);
+  assert.equal(calls[0].body.generationConfig.thinkingConfig.thinkingLevel, 'MEDIUM');
   assert.deepEqual(calls[0].body.generationConfig.imageConfig, {
     imageSize: '4K', imageOutputOptions: { mimeType: 'image/png' }, background: 'TRANSPARENT',
   });
@@ -217,6 +219,42 @@ try {
   reply({outputs:[{data:png,mime_type:'image/jpeg'}]});
   await assert.rejects(requestMap(apiKey,new Blob(['fixture']),'depth'),/PNG/);
   assert.equal(calls.length,1);
+  // Simulate a hanging request before headers or during body download. No
+  // timeout or manual stop may submit another potentially billable request.
+  const normalFetch = globalThis.fetch;
+  const normalTimer = globalThis.setTimeout;
+  for (const key of [apiKey, 'AQ.fixture']) {
+    for (const action of ['timeout', 'back']) {
+      const navigation = new AbortController();
+      const started = Promise.withResolvers();
+      let expire, requests = 0;
+      const token = {};
+      globalThis.setTimeout = (fn, ms) => {
+        assert.equal(ms, 120_000);
+        expire = fn;
+        return token;
+      };
+      globalThis.clearTimeout = id => { if (id === token) expire = undefined; };
+      globalThis.fetch = async (_, { signal }) => {
+        requests++;
+        const pending = new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason));
+        });
+        started.resolve();
+        return action === 'timeout' ? { ok: true, json: () => pending } : pending;
+      };
+      const result = requestMap(key, reference, 'regions', false, '4K', false, navigation.signal);
+      await started.promise;
+      if (action === 'timeout') expire();
+      else navigation.abort();
+      await assert.rejects(result, action === 'timeout' ? /timed out.*charge/i : { name: 'AbortError' });
+      assert.equal(requests, 1);
+      assert.equal(expire, undefined);
+    }
+  }
+  globalThis.fetch = normalFetch;
+  globalThis.setTimeout = normalTimer;
+  globalThis.clearTimeout = original.clearTimeout;
   // The test's bitmaps encode dimensions and crop positions instead of pixels.
   globalThis.window = globalThis;
   globalThis.createImageBitmap = async blob => ({ ...JSON.parse(await blob.text()), close() {} });
