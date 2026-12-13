@@ -1,0 +1,119 @@
+@import "tailwindcss" source(none);
+@source "./";
+@source "../index.html";
+
+@font-face {
+  font-family: "Google Sans Flex";
+  font-style: normal;
+  font-weight: 100 1000;
+  font-display: swap;
+  src: url("/fonts/GoogleSansFlex.ttf") format("truetype");
+}
+
+/* Both editors share the selection. Show handles only on the surface being edited. */
+#root:has([data-selection-mockup]) [data-selection-2d] {
+  display: none;
+}
+
+@layer base {
+  :root {
+    --color-rail: var(--ui-color-ink);
+    --color-canvas: var(--ui-color-paper);
+    --color-gallery: var(--ui-color-accent);
+    --color-pill: var(--ui-color-neutral);
+    --color-placeholder: var(--ui-color-placeholder);
+    --color-muted: var(--ui-color-muted);
+    /* Emil Kowalski custom UI motion curves */
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    font-family: var(--font-display);
+    background-color: var(--ui-color-ink);
+  }
+
+  /* Native mobile feel: eliminate 300ms click delay and accidental text-selection callouts on controls */
+  button,
+  a,
+  [role="button"],
+  [role="option"],
+  [role="slider"] {
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* Prevent iOS Safari auto-zoom on input focus without disabling user pinch-zoom */
+  @media (pointer: coarse) {
+    input,
+    textarea,
+    select {
+      font-size: max(var(--ui-type-input-size), 1em);
+    }
+  }
+}
+
+.tabular-nums-strict {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Tactile press feedback for all input types; hover lift strictly gated to fine hover pointers (zero sticky touch hover!) */
+.btn-tactile {
+  transition:
+    transform var(--ui-motion-tap) var(--ease-out),
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-tactile:hover:not(:disabled) {
+    transform: scale(1.05);
+  }
+}
+
+/* Invisible >=44px touch target expansion for compact 34–40px buttons without overriding absolute/fixed positioning */
+.hit-target-44:not(.absolute):not(.fixed) {
+  position: relative;
+}
+
+.hit-target-44::before {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+/* Respect OS prefers-reduced-motion: drop movement/transform motion, keep gentle opacity/color cues */
+@media (prefers-reduced-motion: reduce) {
+  .btn-tactile,
+  .btn-tactile:hover,
+  .btn-tactile:active {
+    transform: none !important;
+    transition-duration: 0.01ms !important;
+  }
+}

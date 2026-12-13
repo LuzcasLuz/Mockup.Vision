@@ -1,0 +1,108 @@
+/* The camera owns the outer transform. Only the card moves on first paint. */
+@keyframes variation-arrive {
+  from { opacity: 0; transform: scale(.92); }
+}
+
+@keyframes variation-fade {
+  from { opacity: 0; }
+}
+
+.variation-cell .variation-card {
+  animation: variation-arrive var(--ui-motion-enter) var(--ease-out) backwards;
+}
+
+.variation-cell[data-ring="1"] .variation-card { animation-delay: 45ms; }
+.variation-cell[data-ring="2"] .variation-card { animation-delay: 75ms; }
+
+@media (prefers-reduced-motion: reduce) {
+  .variation-wall .variation-cell .variation-card {
+    animation: variation-fade var(--ui-motion-tap) var(--ease-out);
+  }
+}
+
+.variation-card button:focus-visible {
+  outline: 2px solid var(--ui-color-ink);
+  outline-offset: var(--ui-space-1);
+}
+
+.variation-card .variation-lens {
+  --ui-track: rgb(0 0 0 / 45%);
+  --ui-ink: var(--ui-color-paper);
+}
+
+.variation-circle {
+  width: var(--ui-selection-hit);
+  height: var(--ui-selection-hit);
+  border: 2px solid var(--ui-color-paper);
+  background-color: rgb(0 0 0 / 20%);
+  color: var(--ui-color-paper);
+  transition: background-color var(--ui-motion-tap) var(--ease-out),
+              transform var(--ui-motion-tap) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .variation-wall:not([data-dragging], [data-gliding]) .variation-tile[data-selected="false"]:hover .variation-circle,
+  .variation-zoom .variation-tile[data-selected="false"]:hover .variation-circle {
+    background-color: rgb(0 0 0 / 45%);
+  }
+
+  .variation-card .variation-lens:hover { background-color: var(--ui-color-ink); }
+
+  .variation-cell .variation-lens {
+    opacity: 0;
+    transition: opacity var(--ui-motion-tap) var(--ease-out), transform var(--ui-motion-tap) var(--ease-out);
+  }
+
+  .variation-wall:not([data-dragging], [data-gliding]) .variation-card:hover .variation-lens,
+  .variation-cell:has(:focus-visible) .variation-lens { opacity: 1; }
+}
+
+.variation-tile[data-selected="true"] .variation-circle {
+  background-color: var(--ui-color-ink);
+}
+
+.variation-wall[data-dragging],
+.variation-wall[data-dragging] :is(.variation-tile, .variation-lens) {
+  cursor: grabbing;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .variation-wall:not([data-dragging]) .variation-tile:active .variation-circle,
+  .variation-zoom .variation-tile:active .variation-circle {
+    transform: scale(0.86);
+  }
+}
+
+/* A native top-layer dialog centers the preview across the rail and the wall. */
+.tray-root.variation-zoom[open] {
+  container-type: size;
+  display: grid;
+  place-items: center;
+  padding-block: max(var(--ui-space-6), env(safe-area-inset-top), env(safe-area-inset-bottom));
+  padding-inline: max(var(--ui-layout-mobile-gutter), env(safe-area-inset-left), env(safe-area-inset-right));
+}
+
+.variation-scrim {
+  background: rgb(0 0 0 / 48%);
+  backdrop-filter: blur(var(--ui-space-2));
+  cursor: zoom-out;
+}
+
+.variation-zoom .variation-card {
+  clip-path: inset(0 round var(--ui-radius-canvas));
+}
+
+.variation-zoom img { object-fit: contain; border-radius: 0; }
+.variation-zoom .variation-tile { overflow: visible; }
+.variation-zoom[data-closing] .variation-card { pointer-events: none; }
+
+.variation-zoom .variation-circle {
+  width: var(--ui-control-compact);
+  height: var(--ui-control-compact);
+}
+
+.variation-zoom .variation-lens { top: 6px; left: 6px; }
+.variation-zoom .variation-tile:focus-visible {
+  outline-color: var(--ui-color-paper);
+  outline-offset: calc(-1 * var(--ui-space-1));
+}

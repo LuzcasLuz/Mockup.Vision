@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <title>Privacy, terms and licenses · Mockup Vision</title>
+  <style>
+    @font-face{font-family:'Google Sans Flex';src:url('/fonts/GoogleSansFlex.ttf') format('truetype');font-weight:100 1000;font-display:swap}
+    :root {
+      --ink:#232222;
+      --paper:#fff;
+      --soft:#dedddd;
+      --gutter:clamp(24px,5vw,88px);
+      font:400 100%/1.45 'Google Sans Flex','Helvetica Neue',Arial,sans-serif;
+      color:var(--ink);
+      background:var(--paper);
+      -webkit-font-smoothing:antialiased;
+    }
+    * {box-sizing:border-box}
+    body,h1,h2,p {margin:0}
+    body {display:grid;grid-template-columns:clamp(270px,32vw,540px) 1fr}
+    a {color:inherit;text-underline-offset:.18em;text-decoration-thickness:1px}
+    a:focus-visible {outline:2px solid currentColor;outline-offset:4px}
+    header {
+      position:sticky;top:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;
+      height:100dvh;padding:36px 28px 28px;background:var(--ink);color:var(--soft);gap:40px;overflow-y:auto;
+    }
+    .wordmark,h1,h2 {font-weight:350;letter-spacing:-.03em;line-height:.9}
+    .wordmark {font-size:clamp(26px,2.85vw,40px);text-decoration:none}
+    nav {display:grid;gap:12px;font-size:clamp(24px,2.2vw,36px);line-height:1.1;letter-spacing:-.025em}
+    nav a {text-decoration:none;color:#aaa}
+    nav a:hover,nav a:focus-visible,body:not(:has(:target)) a[href="#privacy"],
+    body:has(#privacy:target) a[href="#privacy"],body:has(#terms:target) a[href="#terms"],
+    body:has(#sharing:target) a[href="#sharing"],body:has(#licenses:target) a[href="#licenses"] {color:#fff}
+    .action {
+      display:inline-flex;align-items:center;gap:12px;background:var(--soft);color:var(--ink);
+      text-decoration:none;border-radius:999px;padding:0 20px;min-height:48px;font-size:14px;letter-spacing:-.01em;
+    }
+    .action:hover {background:white}
+    .action:focus-visible {outline-color:var(--soft)}
+    main {min-width:0;max-width:1024px;padding:var(--gutter);margin-inline:auto}
+    h1 {font-size:clamp(60px,9.5vw,156px);letter-spacing:-.04em;margin:0 0 36px}
+    h2 {font-size:clamp(36px,4.6vw,76px);line-height:.96;margin-bottom:24px;text-wrap:balance}
+    p {font-size:clamp(17px,1.42vw,22px);max-width:62ch;letter-spacing:-.012em;text-wrap:pretty}
+    p+p {margin-top:1em}
+    section,footer {margin-top:clamp(48px,6vw,96px);scroll-margin-top:var(--gutter)}
+    footer {padding-bottom:24px}
+    footer p {font-size:16px}
+    .source {background:var(--ink);color:var(--paper);margin-bottom:24px}
+    .source:hover {background:#3c3b3b}
+    .source:focus-visible {outline-color:var(--ink)}
+    @media(max-width:767px) {
+      body {display:block}
+      header {position:static;height:auto;flex-direction:row;align-items:center;padding:20px;gap:12px}
+      nav {display:none}
+      .action {min-height:44px;padding-inline:16px}
+      main {padding:44px 20px}
+      h1 {font-size:clamp(54px,15vw,96px);margin-bottom:24px}
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <a href="/" class="wordmark" aria-label="Mockup Vision">Mockup.<br>Vision</a>
+    <nav aria-label="On this page">
+      <a href="#privacy">Privacy</a>
+      <a href="#terms">Gemini terms</a>
+      <a href="#sharing">Sharing</a>
+      <a href="#licenses">Licenses</a>
+    </nav>
+    <a href="/" class="action">
+      Back to editor
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17.5M13 4.5l7.5 7.5-7.5 7.5"/></svg>
+    </a>
+  </header>
+  <main id="privacy">
+    <h1>Privacy<br>&amp; terms</h1>
+    <p>You can edit the bundled examples, open prepared projects and export locally without an API key. Fonts load from this site. The editor has no analytics or advertising SDK. Your hosting provider may log visits and file requests.</p>
+    <section>
+      <h2>What stays on this device</h2>
+      <p>The last project and variation selection, including images and artwork, are saved in this browser’s IndexedDB for recovery. Your API key is stored in localStorage. Other people using this browser profile and scripts on this origin could access those records. Only use a deployment you trust.</p>
+      <p>Before checking a key or using AI, the app asks you to review the terms below. It remembers the version you accepted in this browser. To forget the key and your choice, open the key panel and choose <strong>Remove</strong>. To delete recovery data too, save your work, close the app and clear this site’s data in browser settings. Deleting local data does not revoke a key or erase files already downloaded.</p>
+    </section>
+    <section id="terms">
+      <h2>Terms for using Gemini</h2>
+      <p>Checking a key contacts Google. Generating previews sends your description and reference images. The editor does not save the description or reuse it for refinement. Preparing photos, refining previews, upscaling and requesting a missing cutout send images to Google. One action can make several billable calls. An explicitly selected Google Cloud express key uses its own model endpoint.</p>
+      <p>Google processes these requests under its own terms. Unpaid services may use submissions for product improvement and human review. Paid services can also retain request data for limited purposes. Do not submit personal, confidential or sensitive information. Check rights to all materials before sending them.</p>
+      <p>Use the Gemini API only for eligible professional or business use by adults, in supported regions. The API integration is not for services directed at or likely to be accessed by minors. Paid services are required when offering the API client in the EEA, Switzerland and the UK. Follow the <a href="https://developers.google.com/terms">Google APIs terms</a>, <a href="https://ai.google.dev/gemini-api/terms">Gemini API terms</a> and applicable <a href="https://cloud.google.com/terms">Google Cloud terms</a>.</p>
+    </section>
+    <section id="sharing">
+      <h2>Before sharing</h2>
+      <p>Editable projects contain full photos, including areas outside the crop. If artwork is included, original videos can contain audio and metadata. Review project names, pixels and layers. Share a flattened image when only the finished view is needed. Older copies made before this privacy update may still contain private metadata.</p>
+    </section>
+    <footer id="licenses">
+      <h2>Code &amp; licenses</h2>
+      <a href="/source.zip" class="action source" download>Download source
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M3 15v3q0 3 3 3h12q3 0 3-3v-3"/></svg>
+      </a>
+      <p>Original code © 2026 The project contributors. <a href="/LICENSE.txt">Mozilla Public License 2.0</a> · <a href="/NOTICE.txt">Project notices</a></p>
+      <p><a href="/THIRD-PARTY-NOTICES.txt">Web libraries</a> · <a href="/RUST-NOTICES.html">Rust notices</a> · <a href="/fonts/OFL.txt">Google Sans Flex license</a></p>
+      <p>This independent project has no affiliation with Google, Apple or Adobe. Product names belong to their respective owners.</p>
+    </footer>
+  </main>
+</body>
+</html>

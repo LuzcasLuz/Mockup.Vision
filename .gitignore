@@ -1,0 +1,55 @@
+# Dependencies
+node_modules/
+dist/
+.vercel/
+*.tsbuildinfo
+
+# Rust build artifacts (keep compiled public/wasm/mockup_core.wasm committed for Vercel!)
+crates/mockup-core/target/
+
+# OS & IDE
+.DS_Store
+*.log
+.env
+.env.local
+
+# Local browser verification
+.playwright-cli/
+output/playwright/
+
+# Regenerate standalone SVGs with npm run export:icons
+output/icons/
+
+# Private work, exports, build evidence and local credentials
+output/
+private/
+.env.*
+!.env.example
+*.local
+*.pem
+*.crt
+*.pfx
+*.p12
+*.key
+.npmrc
+.netrc
+.envrc
+*.credentials.json
+*service-account*.json
+.aws/
+.ssh/
+.local/
+.cache/
+*.mckp
+*.mckup
+*.mockup
+*.mckp.png
+*.mckup.png
+*.mockup.png
+!public/examples/*.mockup
+*.zip
+*.har
+*.trace
+*.log.*
+.vscode/
+.idea/

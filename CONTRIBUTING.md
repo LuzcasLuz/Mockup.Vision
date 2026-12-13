@@ -1,0 +1,30 @@
+# Contributing to Mockup Vision
+
+Use a fresh clone and Node.js 24. The checked-in WebAssembly module works without a Rust installation. No API key, account or environment file is required to run the examples or tests.
+
+```sh
+npm ci --ignore-scripts
+npm run dev
+```
+
+## Before a pull request
+
+1. Start from `main` and keep each change focused. Describe the user-visible result and how to reproduce it.
+2. Use synthetic data for tests. For editor changes, open a bundled example, place artwork, undo an edit and export the result. Include browser and device details for rendering issues.
+3. Add new distributable files to `scripts/release-files.json` after reviewing them. The download includes the files on that list. Review rights, metadata, embedded layers and thumbnails before replacing any example or changing its checksum.
+4. Run the checks below after staging your changes. Tests simulate Google responses.
+
+```sh
+node scripts/release.mjs --check-git
+npm test
+npm run build
+cargo test --locked --manifest-path crates/mockup-core/Cargo.toml
+```
+
+For Rust changes, install the `wasm32-unknown-unknown` target, run `npm run build:wasm` and include the rebuilt module. Binaryen is optional. The example generator is a maintainer utility that needs local input photos, FFmpeg and macOS. The app and tests use the prepared examples in `public/examples`.
+
+## Privacy and licensing
+
+Keep keys, real projects, prompts, browser traces and client files out of commits, issues and screenshots. Check your Git author name and email before pushing. Report sensitive issues using the [security policy](SECURITY.md).
+
+Submit only work you have permission to contribute under the [MPL 2.0](LICENSE). Document the origin and redistribution terms of added assets and update third-party notices for bundled dependencies.

@@ -1,0 +1,229 @@
+/* The frame and artboard fit their content boxes. Reserve controls here so
+   safe areas, tray movement and gallery changes use the same measurements. */
+@media (width < 768px) {
+  .studio-tray {
+    min-height: min(40%, var(--ui-layout-mobile-tray-min));
+    max-height: max(45%, calc(100% - var(--ui-layout-mobile-preview-min) - env(safe-area-inset-top, 0px)));
+  }
+
+  .studio-board {
+    --header-inset: var(--ui-layout-mobile-gutter);
+    --bar-top: var(--ui-layout-mobile-toolbar-top);
+    --bar-bottom: var(--ui-layout-mobile-toolbar-bottom);
+    --row-gap: var(--ui-space-3);
+    --action-gap: var(--ui-space-1);
+    --secondary-row: calc(var(--bar-bottom) + var(--ui-control-icon) + var(--row-gap));
+    --preview-top: calc(var(--bar-top) + var(--ui-control-icon) + var(--ui-space-5));
+    --preview-bottom: calc(var(--bar-bottom) + var(--ui-control-icon) + var(--ui-space-5));
+    --preview-side: var(--ui-layout-mobile-gutter);
+  }
+
+  .studio-board[data-carousel] { --preview-side: max(44px, calc(9% + var(--ui-space-3))); }
+  .studio-board[data-cropping] {
+    --preview-bottom: calc(var(--secondary-row) + var(--ui-control-height) + var(--ui-space-4));
+  }
+  .studio-preview { padding: var(--preview-top) var(--preview-side) var(--preview-bottom); }
+  .studio-gallery { top: var(--preview-top); bottom: var(--preview-bottom); }
+  .studio-nav { top: var(--bar-top); left: var(--header-inset); gap: var(--action-gap); }
+  .studio-export-action { top: var(--bar-top); right: var(--header-inset); }
+  .studio-board .hit-target-44::before { inset: 0; }
+  .studio-tools {
+    left: 50%;
+    translate: -50% 0;
+    align-items: center;
+    justify-content: center;
+    bottom: var(--bar-bottom);
+    width: min(calc(100% - 2 * var(--ui-layout-mobile-gutter)), var(--ui-panel-width));
+    gap: var(--action-gap);
+  }
+  .studio-tools > button { flex-shrink: 0; }
+  .studio-crop { bottom: var(--secondary-row); }
+
+  .studio-art {
+    --art-top: var(--ui-layout-artboard-mobile-top);
+    padding: var(--art-top) var(--ui-space-6) calc(var(--ui-layout-artboard-mobile-bottom) + env(safe-area-inset-bottom, 0px));
+  }
+  .studio-art[data-art-mode="flat"] {
+    --art-top: calc(var(--ui-layout-artboard-mobile-top) + var(--ui-control-height));
+  }
+  .studio-mode, .studio-faces { top: var(--ui-selection-hit); height: var(--ui-control-icon); }
+  .studio-mode { right: var(--ui-layout-mobile-gutter); align-items: center; }
+  .studio-mode button, .studio-faces [role="tab"] { min-height: var(--ui-control-icon); }
+  .studio-faces {
+    left: var(--ui-layout-mobile-gutter);
+    right: calc(var(--ui-layout-mobile-gutter) + var(--ui-control-icon) * 2 + var(--ui-space-5));
+    gap: var(--ui-space-2);
+  }
+  .studio-faces [role="tablist"] { gap: var(--ui-space-3); overflow-x: auto; scrollbar-width: none; }
+  .studio-faces [role="tab"] { font-size: var(--ui-type-choice-size); }
+  .studio-faces > button { flex-shrink: 0; }
+  :root {
+    --mobile-bottom: calc(var(--ui-space-5) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .mobile-page {
+    padding: var(--ui-space-6) var(--ui-layout-mobile-gutter) var(--mobile-bottom);
+  }
+  .mobile-home {
+    padding-block: var(--ui-space-8) calc(var(--ui-space-8) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .mobile-notices { top: var(--ui-layout-mobile-toolbar-top); }
+  .ui-field { font-size: var(--ui-type-input-size); }
+  .create-references {
+    flex-wrap: nowrap;
+    padding-block: var(--ui-space-4) var(--ui-space-3);
+    gap: var(--ui-space-2);
+  }
+  .create-references .ui-reference { aspect-ratio: 4 / 5; height: auto; min-width: 0; }
+  .create-references img { position: absolute; inset: 0; }
+  .create-view textarea { min-height: calc(var(--ui-type-prompt-size) * 2); }
+  .studio-tray:has([data-art-mode="flat"]) { min-height: min(42%, calc(var(--ui-layout-mobile-tray-min) + var(--ui-space-6))); }
+}
+
+@media (width < 360px) {
+  .studio-board { --action-gap: var(--ui-space-1); --header-inset: var(--ui-space-3); }
+  .studio-nav .font-display { font-size: var(--ui-type-caption-size); }
+  .ui-panel:not([data-transparent="true"]) { --ui-panel-padding: var(--ui-space-4); }
+  .ui-segment { gap: var(--ui-space-1); }
+  .mobile-tray .ui-type-title { font-size: var(--ui-space-6); }
+  .create-view { --ui-control-choice-width: 72px; }
+  .studio-art .studio-faces [role="tablist"] { gap: var(--ui-space-2); }
+  .studio-unsaved .grid .ui-pill { font-size: var(--ui-type-caption-size); gap: var(--ui-space-1); }
+}
+@media (width < 768px) and (height < 560px) {
+  .ui-type-counter { font-size: min(var(--ui-type-counter-size), calc(40dvh - env(safe-area-inset-bottom, 0px))); }
+  .mobile-home { padding-block: var(--ui-space-4) var(--mobile-bottom); }
+  .mobile-home .ui-type-display { font-size: var(--ui-space-10); }
+  .create-view .create-references { max-height: 24dvh; }
+}
+
+/* A short landscape screen has space for two work areas side by side. */
+@media (540px <= width < 768px) and (height < 500px) {
+  [data-mobile-studio] { flex-direction: row; }
+  [data-mobile-studio] .studio-tray {
+    flex-basis: min(40%, calc(100% - 340px));
+    min-height: 100%;
+    max-height: 100%;
+    border-radius: var(--ui-radius-notice) 0 0 var(--ui-radius-notice);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+  [data-mobile-studio="expanded"] .studio-tray { flex-basis: min(52%, calc(100% - 320px)); }
+  .studio-board {
+    --action-gap: var(--ui-space-1);
+    --header-inset: var(--ui-space-3);
+    --ui-layout-mobile-gutter: var(--ui-space-3);
+    --bar-top: var(--ui-space-3);
+    --bar-bottom: calc(var(--ui-space-3) + env(safe-area-inset-bottom, 0px));
+  }
+  .studio-nav .font-display { font-size: var(--ui-type-caption-size); }
+  .studio-art { --ui-layout-mobile-gutter: var(--ui-space-3); }
+  .studio-faces [role="tablist"] { gap: var(--ui-space-2); }
+  .ui-type-brand-mobile { font-size: min(var(--ui-type-brand-mobile-size), 22dvh); }
+  .mobile-home { overflow: auto; gap: var(--ui-space-4); }
+}
+
+/* Only the contents scroll. The grip stays reachable above the keyboard. */
+.tray-root {
+  position: fixed;
+  inset: 0 0 auto;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: var(--ui-layout-mobile-toolbar-top) 0 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+.tray-root[open] { display: flex; align-items: flex-end; outline: none; }
+.tray-root::backdrop { background: transparent; }
+.tray-scrim { position: absolute; inset: 0; background: rgb(0 0 0 / 32%); }
+/* The preview stays color-accurate during live adjustments. */
+.tray-root:has(.studio-adjustments, .studio-layers) .tray-scrim { background: transparent; }
+.mobile-tray {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 100%;
+  padding: 0;
+  border-radius: var(--ui-radius-panel) var(--ui-radius-panel) 0 0;
+  box-shadow: 0 -8px 36px rgb(0 0 0 / 18%);
+  overflow: hidden;
+}
+.tray-grip {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: var(--ui-control-icon);
+  touch-action: pan-x pinch-zoom;
+  cursor: grab;
+}
+.tray-grip:active { cursor: grabbing; }
+.tray-grip:focus-visible { outline: none; }
+.tray-grip:focus-visible span { outline: 2px solid currentColor; outline-offset: 5px; opacity: .85; }
+.tray-grip span {
+  width: var(--ui-space-10);
+  height: var(--ui-space-1);
+  border-radius: var(--ui-radius-pill);
+  background: currentColor;
+  opacity: .45;
+}
+.tray-grip:active span { opacity: .85; }
+.tray-grip:disabled { cursor: default; }
+.tray-grip:disabled span { opacity: .16; }
+.tray-scroll { overflow-y: auto; overscroll-behavior: contain; }
+/* At the top, leave swipe-down to the tray and swipe-up to native scrolling. */
+.tray-scroll:not([data-scrolled]) { touch-action: pan-x pan-down pinch-zoom; }
+@media (prefers-reduced-motion: no-preference) {
+  .tray-scroll { transition: height 210ms var(--ease-drawer); }
+  .studio-tray > button { transition: opacity var(--ui-motion-tap) var(--ease-out); }
+}
+body:has(.tray-root[open]) .studio-tray > button { opacity: 0; }
+body:has(.tray-root .studio-layers) .studio-tray::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  background: rgb(0 0 0 / 35%);
+  pointer-events: none;
+}
+.mobile-tray .ui-field { font-size: var(--ui-type-input-size); }
+.tray-content {
+  max-width: calc(var(--ui-panel-wide-width) + var(--ui-layout-mobile-gutter) * 2);
+  margin-inline: auto;
+  padding-inline: max(var(--ui-layout-mobile-gutter), env(safe-area-inset-left, 0px))
+                  max(var(--ui-layout-mobile-gutter), env(safe-area-inset-right, 0px));
+  padding-bottom: calc(var(--ui-space-6) + env(safe-area-inset-bottom, 0px));
+}
+/* In landscape, keep the strip over the artwork so it never covers the map or its timer.
+   The artwork sits on the right on small screens and on the left in the wide studio. */
+@media (540px <= width < 768px) and (height < 500px), (width >= 768px) and (height <= 500px) {
+  .tray-root:has(.studio-layers) .mobile-tray { width: min(40%, calc(100% - 340px)); }
+  .tray-content.studio-layers { padding-inline: var(--ui-space-2); }
+  .studio-layers.tray-content .layer-caption { grid-template-columns: auto 1fr auto; padding-inline: 0; gap: 0; }
+  .studio-layers.tray-content .ui-pill[data-size=compact] { padding-inline: var(--ui-space-2); }
+  .studio-layers.tray-content .layer-name { flex-direction: column; align-items: center; text-align: center; gap: 0; }
+  .studio-layers.tray-content .layer-name > :last-child::before { content: none; }
+}
+@media (540px <= width < 768px) and (height < 500px) {
+  .tray-root:has(.studio-layers) { justify-content: flex-end; }
+}
+.tray-title { margin: 0 0 var(--ui-space-5); overflow-wrap: anywhere; }
+.tray-content > .ui-pill + .ui-pill { margin-top: var(--ui-space-2); }
+.mobile-tray .ui-pill[data-size="compact"], .studio-adjustments [aria-label="More adjustments"] {
+  min-height: var(--ui-control-icon);
+}
+.mobile-options .ui-pill { min-width: 0; padding-inline: var(--ui-space-1); }
+.mobile-options .grid-cols-4 .ui-type-choice { font-size: var(--ui-type-input-size); }
+.tray-content.studio-info { display: flex; flex-direction: column; gap: var(--ui-panel-gap); }
+.tray-content.studio-info .tray-title { margin-bottom: var(--ui-space-1); }
+.studio-unsaved .ui-pill { padding-inline: var(--ui-space-2); }
+.studio-adjustments .ui-slider-column { min-height: calc(var(--ui-slider-compact-height) + var(--ui-space-12)); }
+.api-key-tray { display: flex; flex-direction: column; gap: var(--ui-space-6); }
+.variation-control { display: grid; grid-template-columns: 1fr auto; align-items: center; row-gap: var(--ui-space-3); }
+.variation-control input { grid-column: 1 / -1; width: 100%; height: var(--ui-control-icon); accent-color: var(--ui-ink); }
