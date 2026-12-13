@@ -2,7 +2,7 @@
 
 A browser-based mockup editor built with React, TypeScript, Rust, WebAssembly and WebGL2. Try the included examples or open a prepared project without a key. Preparing a new photo or generating previews uses a separate Google service.
 
-[Open the editor](https://mockapi-vision.vercel.app/) · [Try an example](#try-the-editor) · [Run locally](#development) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+[Open the editor](https://mockup.vision/) · [Try an example](#try-the-editor) · [Run locally](#development) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
 
 | Paper poster | Cotton tote | Kraft box | Phone screen |
 | --- | --- | --- | --- |
