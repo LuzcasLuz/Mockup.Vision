@@ -9,7 +9,7 @@ import { LOAD_FILE_ACCEPT } from '../../engine/fileName';
 import { recoveryParts } from '../../engine/projectLimits';
 import { startImageProcessing } from './imageProcessing';
 import { Icon } from '../Icons';
-import { SelectionDeck } from '../SelectionDeck';
+import { ResolutionDeck } from '../SelectionDeck';
 import { useMatchCut } from '../motionConfig';
 
 export const LoadView: React.FC<FileLoader> = ({ handleFiles, reading: busy }) => {
@@ -62,9 +62,8 @@ export const LoadView: React.FC<FileLoader> = ({ handleFiles, reading: busy }) =
       <div className="ml-auto flex gap-[var(--ui-space-3)] items-center" onPointerDown={(e) => e.stopPropagation()}>
         {pendingLoad.kind === 'image' && (
           <div className="relative">
-            <SelectionDeck open={qualityOpen} onClose={() => setQualityOpen(false)} title="Quality"
-              options={[{ value: '4K', label: '4K' }, { value: '8K', label: '8K' }]} value={targetResolution}
-              onSelect={setTargetResolution} columns={2} align="right" theme="light" widthClass="w-48" />
+            <ResolutionDeck open={qualityOpen} onClose={() => setQualityOpen(false)} title="Quality"
+              value={targetResolution} onSelect={setTargetResolution} />
             <button onClick={() => setQualityOpen(!qualityOpen)}
               className="btn-tactile h-14 px-[var(--ui-space-5)] rounded-full bg-[var(--ui-color-neutral)] text-[var(--ui-color-ink)] font-display ui-type-choice cursor-pointer"
               aria-label="Import quality" aria-expanded={qualityOpen} aria-haspopup={isMobile ? 'dialog' : 'listbox'}>

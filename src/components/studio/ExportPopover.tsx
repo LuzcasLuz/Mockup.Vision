@@ -1,10 +1,11 @@
 import { exportDocument, exportEditableProject } from '../../engine/gpu/documentExport';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getCurrentProject, useAppStore } from '../../store/useAppStore';
 import { notify } from '../../store/useNotificationStore';
 import { exportHighResImage, exportMockupVideo, getNativeExportDimensions, triggerBrowserDownload, type ImageExportFormat } from '../../engine/gpu/exporter';
 import { documentSize, hasCutout, hasVideo, imageExportSize, longestSide, resolutionOptions, videoExportPlans, type Dimensions, type VideoExportPlan } from '../../engine/gpu/exportPlan';
-import { safeFileName } from '../../engine/fileName';
+import { MOCKUP_FILE_EXTENSION, safeFileName } from '../../engine/fileName';
+import { warmProjectImages } from '../../engine/projectImages';
 import { wasmEngine } from '../../engine/wasm/client';
 import { buildSceneMiniPalette } from '../../engine/paletteUtils';
 import { ResponsivePanel } from '../ui/ResponsivePanel';
@@ -12,12 +13,12 @@ import { TextField, SegmentedControl, Toggle } from '../ui/Controls';
 import { ExportButton, useExportProgress } from '../ui/ExportButton';
 import { Icon } from '../Icons';
 
-interface Props { mediaByElementId: Map<string, TexImageSource>; staticBitmapsByElementId: Map<string, ImageBitmap> }
+interface Props { ready: boolean; mediaByElementId: Map<string, TexImageSource>; staticBitmapsByElementId: Map<string, ImageBitmap> }
 
 const formats = [
   { value: 'image', label: 'image' },
   { value: 'video', label: '.mp4' },
-  { value: 'mockup', label: '.mckp' },
+  { value: 'mockup', label: MOCKUP_FILE_EXTENSION },
   { value: 'psd', label: '.psd' },
 ] as const;
 const stillFormats = formats.filter(option => option.value !== 'video');
@@ -57,8 +58,8 @@ function ImageDetails({ sizes, original, transparent }: {
   </>;
 }
 
-export function ExportPopover({ mediaByElementId, staticBitmapsByElementId }: Props) {
-  const { scene, scenes, exportOpen, setExportOpen, exportTab, setExportTab, setSceneName, markSceneSaved } = useAppStore();
+export function ExportPopover({ ready, mediaByElementId, staticBitmapsByElementId }: Props) {
+  const { scene, scenes, exportOpen, setExportOpen, exportTab, setExportTab, setSceneName, markSceneSaved, unsavedExitTarget } = useAppStore();
   const [includeArtwork, setIncludeArtwork] = useState(true);
   const [includeProcessedMaps, setIncludeProcessedMaps] = useState(false);
   const [size, setSize] = useState(4096);
@@ -68,6 +69,11 @@ export function ExportPopover({ mediaByElementId, staticBitmapsByElementId }: Pr
   const [imageScope, setImageScope] = useState<'current' | 'all'>('current');
   const [psdScope, setPsdScope] = useState<'current' | 'all'>('current');
   const { busy, progress, report, finish, reset } = useExportProgress();
+  const dismissed = useRef(false);
+  useEffect(() => {
+    if (!ready || !scene || busy || unsavedExitTarget) return;
+    return warmProjectImages(scenes, scene);
+  }, [ready, scene, scenes, busy, unsavedExitTarget]);
   const native = scene ? getNativeExportDimensions(scene) : null;
   const videoAvailable = scene && hasVideo(scene);
   const tab = exportTab === 'video' && !videoAvailable ? 'image' : exportTab;
@@ -91,6 +97,8 @@ export function ExportPopover({ mediaByElementId, staticBitmapsByElementId }: Pr
   const blocked = busy || (tab === 'video' && !videoPlan);
   const save = async () => {
     if (blocked) return;
+    dismissed.current = false;
+    const revision = useAppStore.getState().projectRevision;
     report(1);
     const name = safeFileName(scene.name);
     const project = getCurrentProject();
@@ -127,12 +135,14 @@ export function ExportPopover({ mediaByElementId, staticBitmapsByElementId }: Pr
         if (entries.length) { const bytes = await wasmEngine.encodeMockupZip(entries); triggerBrowserDownload(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/zip' }), `${name}.zip`); }
       }
       await finish();
-      notify(message, 'success'); setExportOpen(false);
+      notify(message, 'success');
+      if (!dismissed.current && useAppStore.getState().projectRevision === revision) setExportOpen(false);
     } catch (e) { notify(e instanceof Error ? e.message : 'Export failed.', 'error'); }
     finally { reset(); }
   };
   return (
-    <ResponsivePanel open={exportOpen} onDismiss={() => setExportOpen(false)} busy={busy}
+    <ResponsivePanel open={exportOpen} onDismiss={() => { dismissed.current = true; setExportOpen(false); }}
+      busy={busy && tab !== 'mockup' && tab !== 'psd'}
       label="Export" trayTitle="Export" palette={mini} trayClassName="studio-export"
       desktop={{
         portal: true,

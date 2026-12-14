@@ -2,6 +2,77 @@
 //! to pixel-locked 4K/8K edges, plus photo-anchored intrinsic decomposition separating
 //! real diffuse illumination, master-photo micro-texture, and optical specular reflections.
 
+/// Soften the inside tips of stair steps in the union of the printable faces.
+/// No expansion into gaps or occluders. Fractional source coverage is retained.
+/// Changes stay above the 128 cutoff, so this is safe to run in place.
+pub fn refine_surface_alpha(alpha: &mut [u8], width: usize) {
+    if width < 3 || alpha.len() / width < 3 {
+        return;
+    }
+    for y in 1..alpha.len() / width - 1 {
+        for x in 1..width - 1 {
+            let i = y * width + x;
+            if alpha[i] != 255 {
+                continue;
+            }
+            let left = alpha[i - 1] >= 128;
+            let right = alpha[i + 1] >= 128;
+            let up = alpha[i - width] >= 128;
+            let down = alpha[i + width] >= 128;
+            // A step has two adjacent exposed sides. Keep straight edges,
+            // one-pixel lines and interiors (including face seams) unchanged.
+            if left == right || up == down {
+                continue;
+            }
+            let (a, b) = if left == up {
+                (i - width + 1, i + width - 1)
+            } else {
+                (i - width - 1, i + width + 1)
+            };
+            // A square corner has no continuation along either diagonal.
+            // Each continuation trims a small triangle from the pixel.
+            let steps = u8::from(alpha[a] >= 128) + u8::from(alpha[b] >= 128);
+            alpha[i] = 255 - 32 * steps;
+        }
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::refine_surface_alpha;
+
+    #[test]
+    fn smooth_steps_without_moving_the_contour() {
+        let mut alpha = [0u8; 49];
+        for y in 0..7 {
+            for x in y..7 {
+                alpha[y * 7 + x] = 255;
+            }
+        }
+        alpha[8] = 174;
+        let source = alpha;
+        refine_surface_alpha(&mut alpha, 7);
+        assert_eq!(alpha[8], 174);
+        assert_eq!(alpha[24], 191);
+        assert_eq!(alpha[25], 255);
+        assert_eq!(alpha.map(|v| v >= 128), source.map(|v| v >= 128));
+        assert_eq!(alpha[0], 255);
+    }
+
+    #[test]
+    fn preserve_corners_holes_and_thin_lines() {
+        let mut alpha = [0u8; 81];
+        for y in 1..6 {
+            alpha[y * 9 + 1..y * 9 + 8].fill(255);
+        }
+        alpha[3 * 9 + 4] = 0;
+        alpha[64..71].fill(255);
+        let source = alpha;
+        refine_surface_alpha(&mut alpha, 9);
+        assert_eq!(alpha, source);
+    }
+}
+
 /// Upsamples a low-resolution binary/label mask for `surface_id` (0 = all non-zero surfaces)
 /// to match `(gw, gh)` using a fast O(N) Guided Filter guided by the master photo luminance.
 pub fn guided_upsample_alpha(

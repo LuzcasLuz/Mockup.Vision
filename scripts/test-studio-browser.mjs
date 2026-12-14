@@ -1,19 +1,42 @@
 // In an isolated tab served by Vite: await import('/scripts/test-studio-browser.mjs').then(m=>m.checkStudio())
 // No credentials or provider calls. Exercises the production WASM worker, GPU, project and Adobe file writer.
 import { readPsd } from 'ag-psd';
-import { buildSceneFromPhoto, regenerateMap } from '../src/engine/gemini/pipeline.ts';
+import { examples } from '../src/examples.ts';
+import { buildSceneFromPhoto, extractObjectCutoutForScene, fitPreview, regenerateMap, rebuildLighting } from '../src/engine/gemini/pipeline.ts';
+import { appliedMaskPixels } from '../src/engine/maskOffset.ts';
 import { MockupGpuRenderer } from '../src/engine/gpu/MockupRenderer.ts';
 import { renderMockupCanvas } from '../src/engine/gpu/exporter.ts';
 import { exportDocument, exportEditableProject } from '../src/engine/gpu/documentExport.ts';
 import { exportLayeredMockupPsd } from '../src/engine/gpu/psdExporter.ts';
-import { mapNames } from '../src/engine/layers.ts';
+import { inspectionLayers, mapNames } from '../src/engine/layers.ts';
 import { releaseSceneUrls } from '../src/engine/project.ts';
-import { exportMockupArchive, importMockupProject } from '../src/engine/mockupArchive.ts';
+import { exportMockupArchive, exportMockupProject, importMockupProject } from '../src/engine/mockupArchive.ts';
+import { prepareImage } from '../src/engine/projectImages.ts';
 import { useAppStore } from '../src/store/useAppStore.ts';
 import { blobToBase64, blobToRgba, encodeBitmap, loadImageDimensions } from '../src/engine/imageUtils.ts';
 
 function expect(ok, message) {
   if (!ok) throw new Error(message);
+}
+
+// Decode the shipped projects through the same worker and cutout checks as Home.
+export async function checkExamples() {
+  for (const { id, label } of examples) {
+    const response = await fetch('/examples/' + id + '.mckp');
+    expect(response.ok, 'Missing ' + label);
+    const project = await importMockupProject(await response.blob());
+    try {
+      const { name, layers, surfaces } = project.scenes[0];
+      expect(name === label && surfaces.length && surfaces.every(s => s.elements.length), 'Missing artwork in ' + label);
+      expect(layers.objectMaskBlob && layers.objectBbox && layers.normalsBlob, 'Missing layers in ' + label);
+      const { maps, errors } = layers.perception;
+      expect(!Object.keys(errors).length && maps.regions && maps.cutout && maps.depth && maps.white, 'Incomplete maps in ' + label);
+      const size = await loadImageDimensions(layers.masterBlob);
+      expect(size.width === project.scenes[0].masterWidth && size.height === project.scenes[0].masterHeight, 'Incorrect size in ' + label);
+    } finally {
+      for (const scene of project.scenes) releaseSceneUrls(scene, []);
+    }
+  }
 }
 
 // Run checkProjectLoading() from Home in a fresh, isolated browser profile.
@@ -22,7 +45,7 @@ export async function checkProjectLoading() {
   const input = document.querySelector('.home-actions input[type=file]');
   expect(input && state().stage === 'home', 'Start on Home');
   const transfer = async (sample, name) => {
-    const response = await fetch('/examples/' + sample + '.mockup');
+    const response = await fetch('/examples/' + sample + '.mckp');
     expect(response.ok, 'Missing project fixture');
     const data = new DataTransfer();
     data.items.add(new File([await response.blob()], name));
@@ -37,11 +60,23 @@ export async function checkProjectLoading() {
     expect(state().stage === 'studio' && state().projectRevision === revision + 1, 'Expected one direct open');
   };
   const revision = state().projectRevision;
-  input.files = (await transfer('terracotta-iphone', 'phone.mckp')).files;
+  const trigger = document.querySelector('aside button[aria-label="Try examples"]');
+  const group = document.getElementById(trigger?.getAttribute('aria-controls'));
+  expect(group?.inert && !document.querySelector('.home-actions img'), 'Examples start stacked in the rail');
+  trigger.click();
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  const cards = group.querySelectorAll('button');
+  expect(!group.inert && cards.length === examples.length && document.activeElement === cards[0], 'Expand and focus examples');
+  expect(state().projectRevision === revision && state().stage === 'home', 'Expanding the stack opened a project');
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  expect(group.inert && document.activeElement === trigger, 'Escape should fold the stack and return focus');
+
+  input.files = (await transfer('phone', 'phone.mckp')).files;
   input.dispatchEvent(new Event('change', { bubbles: true }));
   await waitForStudio(revision);
   const previousId = state().scene.id;
-  const dataTransfer = await transfer('cotton-tote-fabric', 'tote.MCKUP');
+  const dataTransfer = await transfer('notebook', 'notebook.MCKP');
   const target = document.querySelector('aside');
   for (const type of ['dragover', 'drop']) {
     const event = new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true });
@@ -62,12 +97,59 @@ const fill = (ctx, color, x = 0, y = 0, w = 640, h = 400) => {
   ctx.fillStyle = color;
   ctx.fillRect(x, y, w, h);
 };
+
+// Run on a local test profile, with the app mounted.
+export async function checkArtworkInput() {
+  const state = useAppStore.getState;
+  const project = await importMockupProject(await (await fetch('/examples/box.mckp')).blob());
+  const front = project.scenes[0].surfaces.find(s => s.role === 'front');
+  expect(front?.elements.length === 1, 'Expected the supplied box artwork');
+  state().openProjectInStudio(project, { previewOnly: true });
+  const waitFor = async (condition, message) => {
+    const deadline = performance.now() + 10000;
+    while (!condition()) {
+      expect(performance.now() < deadline, message);
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+  };
+  const canvas = () => document.querySelector(`.studio-gallery [data-slot="0"][data-gallery-id="${project.activeSceneId}"] canvas:not([data-pass])`);
+  await waitFor(() => canvas()?.style.visibility === 'visible', 'Preview not ready');
+  const face = () => state().scene.surfaces.find(s => s.id === front.id);
+  const data = new DataTransfer();
+  data.items.add(new File([await png(48, 32, c => fill(c, 'red'))], 'test.png', { type: 'image/png' }));
+  const box = canvas().getBoundingClientRect();
+  const [x, y, right, bottom] = front.bbox;
+  const point = { clientX: box.left + (x + right) / 2 * box.width, clientY: box.top + (y + bottom) / 2 * box.height };
+  for (const type of ['dragenter', 'dragover', 'drop']) {
+    const event = new DragEvent(type, { ...point, dataTransfer: data, bubbles: true, cancelable: true });
+    expect(!canvas().dispatchEvent(event), 'Unhandled preview ' + type);
+  }
+  await waitFor(() => face().elements.length === 2, 'Drop missed the front face');
+  expect(state().activeSurfaceId === face().id, 'Drop did not activate the face');
+  const paste = (target, clipboardData) => target.dispatchEvent(
+    new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true })
+  );
+  const input = document.body.appendChild(document.createElement('input'));
+  try { expect(paste(input, data), 'Intercepted paste into an input'); }
+  finally { input.remove(); }
+  const text = new DataTransfer();
+  text.setData('text/plain', 'ordinary text');
+  expect(paste(document.body, text), 'Intercepted text paste');
+  expect(!paste(document.body, data), 'Image paste ignored');
+  await waitFor(() => face().elements.length === 3, 'Paste missed the active face');
+  expect(state().selectedElementId === face().elements[2].id, 'Pasted layer was not selected');
+  state().undo();
+  expect(face().elements.length === 2, 'Paste did not undo independently');
+  state().undo();
+  expect(face().elements.length === 1 && face().elements[0].id === front.elements[0].id, 'Drop did not restore the original artwork');
+}
+
 function requestedMap(prompt) {
   if (prompt.toLowerCase().includes('printable alpha mask')) return 'mask';
   if (prompt.includes('segmentation')) return 'regions';
   if (prompt.includes('camera-space')) return 'normals';
   if (prompt.includes('metric depth')) return 'depth';
-  if (prompt.includes('transparent RGBA')) return 'cutout';
+  if (prompt.includes('opaque product mask')) return 'cutout';
   if (prompt.includes('pitch-black')) return 'black';
   return 'white';
 }
@@ -90,6 +172,8 @@ async function checkSourceMask(scene, sourceMask, edgeX, edgeY) {
   expect(source[4 * (640 * edgeY + edgeX) + 3] === 96, 'Missing fractional edge in fixture');
   compareAlpha(source, await nativeMaskPixels(perception.maps.mask), 'Source PNG');
   compareAlpha(source, await nativeMaskPixels(maskBlob), 'Packed mask');
+  expect(scene.compositing.maskOffset === 2, 'Unexpected initial mask offset');
+  const applied = (await appliedMaskPixels(scene)).rgba;
   // Debug view 16 emits the mask texture's alpha as grayscale, before lighting and film.
   const canvas = new OffscreenCanvas(640, 400);
   const renderer = new MockupGpuRenderer(canvas);
@@ -98,11 +182,11 @@ async function checkSourceMask(scene, sourceMask, edgeX, edgeY) {
     renderer.render(scene, { debugView: 16, supersample: false });
     const ctx = new OffscreenCanvas(640, 400).getContext('2d');
     ctx.drawImage(canvas, 0, 0);
-    compareAlpha(source, ctx.getImageData(0, 0, 640, 400).data, 'GPU coverage', 0);
+    compareAlpha(applied, ctx.getImageData(0, 0, 640, 400).data, 'GPU coverage', 0);
   } finally {
     renderer.dispose();
   }
-  return source;
+  return applied;
 }
 const pages = {
   geometryMode: 'irregular',
@@ -127,7 +211,7 @@ const pages = {
     };
   }),
 };
-async function pageImages(width) {
+async function pageImages(width, mapWidth = 640) {
   const height = (width * 5) / 8;
   const draw = (c) => {
     fill(c, '#243849');
@@ -135,7 +219,7 @@ async function pageImages(width) {
     fill(c, '#243849', 400, 104, 28, 70);
   };
   const masterBlob = await png(width, height, draw);
-  const sourceMask = await png(640, 400, (c) => {
+  const sourceMask = await png(mapWidth, mapWidth * 5 / 8, (c) => {
     fill(c, '#ffffff60', 64, 40, 1, 320);
     fill(c, '#fff', 65, 40, 511, 320);
     c.clearRect(400, 104, 28, 70);
@@ -155,13 +239,15 @@ async function pageImages(width) {
     white: draw,
     black: (c) => fill(c, 'black'),
     cutout: (c) => {
+      fill(c, 'black');
       fill(c, '#fff', 60, 36, 520, 328);
-      c.clearRect(400, 104, 28, 70);
+      fill(c, 'red', 64, 40, 512, 320);
+      fill(c, 'black', 400, 104, 28, 70);
     },
   };
   const maps = { mask: (await blobToBase64(sourceMask)).base64 };
   for (const [name, fn] of Object.entries(input))
-    maps[name] = (await blobToBase64(await png(640, 400, fn))).base64;
+    maps[name] = (await blobToBase64(await png(mapWidth, mapWidth * 5 / 8, fn))).base64;
   return { masterBlob, sourceMask, maps };
 }
 
@@ -170,7 +256,7 @@ const mapResponse = (data) => Response.json({
   steps: [{ type: 'model_output', content: [{ type: 'image', mime_type: 'image/png', data }] }],
 });
 
-export async function fixture(width = 640, failDepth = false) {
+export async function fixture(width = 640, failDepth = false, dedicatedMask = false) {
   const { masterBlob, sourceMask, maps } = await pageImages(width);
   const orig = window.fetch;
   const calls = [];
@@ -190,7 +276,15 @@ export async function fixture(width = 640, failDepth = false) {
   const mediaByElementId = new Map();
   try {
     let scene = await buildSceneFromPhoto({ apiKey: 'fixture', masterBlob, onProgress: () => {} });
-    expect(new Set(calls).size === 8 && calls.length === 8, 'Unexpected map requests ' + JSON.stringify(calls));
+    expect(new Set(calls).size === 7 && calls.length === 7 && !calls.includes('mask'),
+      'Unexpected map requests ' + JSON.stringify(calls));
+    expect(scene.layers.perception.maskSource === 'regions', 'Missing local coverage');
+    if (dedicatedMask) {
+      const original = scene;
+      scene = await regenerateMap('fixture', original, 'mask');
+      releaseSceneUrls(original, [scene]);
+      expect(calls.at(-1) === 'mask' && calls.length === 8, 'Expected a single manual mask');
+    }
     if (failDepth) {
       const { layers } = scene;
       expect(
@@ -218,7 +312,7 @@ export async function fixture(width = 640, failDepth = false) {
     }
     if (width === 640) {
       scene = await regenerateMap('fixture', scene, 'depth');
-      expect(calls.length === 9 && calls.at(-1) === 'depth', 'Retry requested unrelated maps');
+      expect(calls.length === (dedicatedMask ? 9 : 8) && calls.at(-1) === 'depth', 'Retry requested unrelated maps');
       expect(scene.surfaces[1].elements[0].id === 'fixture-1', 'Retry lost artwork');
       expect(scene.layers.depthBlob && !scene.layers.perception.errors.depth, 'Retry did not restore depth');
     }
@@ -227,6 +321,246 @@ export async function fixture(width = 640, failDepth = false) {
     window.fetch = orig;
   }
 }
+export async function checkResolutions() {
+  const orig = window.fetch;
+  const results = [];
+  for (const [resolution, limit] of [['1K', 1024], ['2K', 2048]]) {
+    const { masterBlob: source, maps } = await pageImages(3072, limit);
+    const calls = [], scenes = [];
+    window.fetch = async (url, opts) => {
+      if (new URL(url, location.href).hostname !== 'generativelanguage.googleapis.com') return orig(url, opts);
+      const payload = JSON.parse(opts.body);
+      if (payload.generationConfig?.responseMimeType === 'application/json')
+        return generatedPart({ text: JSON.stringify(pages) });
+      const key = requestedMap(payload.input[1].text);
+      const input = new Blob([Uint8Array.from(atob(payload.input[0].data), c => c.charCodeAt(0))]);
+      const { width, height } = await loadImageDimensions(input);
+      expect(width === limit && height === limit * 5 / 8, 'Unexpected reference dimensions for ' + key);
+      expect(payload.response_format.image_size === resolution, 'Unexpected output size for ' + key);
+      calls.push(key);
+      return mapResponse(maps[key]);
+    };
+    try {
+      const masterBlob = await fitPreview(source, resolution);
+      expect(await fitPreview(masterBlob, resolution) === masterBlob, 'Redundant resize');
+      const scene = await buildSceneFromPhoto({ apiKey: 'fixture', masterBlob, resolution, onProgress: () => {} });
+      scenes.push(scene);
+      expect(scene.masterWidth === limit && scene.masterHeight === limit * 5 / 8, 'Wrong working size');
+      expect(calls.length === 6 && new Set(calls).size === 6 && !calls.includes('mask') && !Object.keys(scene.layers.perception.errors).length,
+        'Incomplete map set ' + resolution);
+      const { blob } = await exportMockupArchive(scene, { includeArtwork: false });
+      const restored = (await importMockupProject(blob)).scenes[0];
+      scenes.push(restored);
+      expect(restored.layers.perception.resolution === resolution, 'Missing project resolution');
+      scenes.push(await regenerateMap('fixture', restored, 'mask'));
+      scenes.push(await regenerateMap('fixture', restored, 'black'));
+      const cutout = await extractObjectCutoutForScene({ apiKey: 'fixture', scene: restored });
+      URL.revokeObjectURL(cutout.objectMaskUrl);
+      expect(calls.slice(6).join(',') === 'mask,black,cutout', 'Unexpected regeneration');
+      results.push({ resolution, width: scene.masterWidth, height: scene.masterHeight, maps: 6, regenerated: 3 });
+    } finally {
+      window.fetch = orig;
+      for (const scene of scenes) releaseSceneUrls(scene, []);
+    }
+  }
+  return results;
+}
+
+export async function checkLighting() {
+  const { maps } = await pageImages(640);
+  const clean = await png(640, 400, c => {
+    fill(c, '#111');
+    fill(c, '#e8e8e8', 64, 40, 512, 320);
+    fill(c, '#909090', 90, 60, 200, 220);
+    fill(c, '#9a9a9a', 115, 62, 1, 200);
+  });
+  maps.white = (await blobToBase64(clean)).base64;
+  maps.black = (await blobToBase64(await png(640, 400, c => {
+    fill(c, 'black');
+    fill(c, '#555', 360, 60, 16, 120);
+  }))).base64;
+  const orig = window.fetch;
+  const calls = [], scenes = [];
+  let missing = false;
+  window.fetch = async (url, opts) => {
+    if (new URL(url, location.href).hostname !== 'generativelanguage.googleapis.com') return orig(url, opts);
+    const payload = JSON.parse(opts.body);
+    if (payload.contents) return generatedPart({ text: JSON.stringify(pages) });
+    const key = requestedMap(payload.input[1].text);
+    calls.push(key);
+    if (missing && key === 'white') return new Response('', { status: 503 });
+    if (['black', 'depth', 'normals', 'cutout'].includes(key)) {
+      const input = new Blob([Uint8Array.from(atob(payload.input[0].data), c => c.charCodeAt(0))]);
+      expect((await nativeMaskPixels(input))[4 * (80 * 640 + 105)] === (missing ? 255 : 144), 'Wrong reference for ' + key);
+    }
+    return mapResponse(maps[key]);
+  };
+  const build = async (color) => {
+    const masterBlob = await png(640, 400, c => {
+      fill(c, '#ddd');
+      for (let x = 128; x < 280; x += 9) fill(c, color, x, 100, 3, 105);
+    });
+    const scene = await buildSceneFromPhoto({ masterBlob, apiKey: 'fixture', onProgress: () => {} });
+    scenes.push(scene);
+    return scene;
+  };
+  const at = (pixels, x, y = 110) => pixels[4 * (y*640 + x)];
+  try {
+    const first = await build('#222');
+    const second = await build('#fff');
+    expect(calls.length === 12 && calls.indexOf('white') < calls.indexOf('black'), 'Unexpected lighting requests');
+    const base = await nativeMaskPixels(first.layers.masterBlob);
+    const other = await nativeMaskPixels(second.layers.masterBlob);
+    expect(base.every((v, i) => v === other[i]), 'Printed pixels reached the template');
+    expect(at(base, 128) === 144 && at(base, 115) === 154, 'Template lost the plate texture');
+    expect(at(base, 12) === 221 && at(base, 410) === 221, 'Changed the background or occlusion');
+    expect(inspectionLayers(first)[5].title === 'Blank template', 'No template in the layer strip');
+    const shadows = await nativeMaskPixels(first.layers.whitePlateBlob);
+    const glare = await nativeMaskPixels(first.layers.reflectionBlob);
+    expect(at(shadows, 115) > at(shadows, 114) && at(shadows, 114) < at(shadows, 320), 'Lost grain or shading');
+    expect(at(glare, 365) > 60 && at(glare, 320) === 0, 'Missing reflection');
+    expect(at(shadows, 62) === at(shadows, 70), 'Offset sampled the background');
+    const rebuilt = await rebuildLighting({ ...second, compositing: { ...second.compositing, maskOffset: 0 } });
+    scenes.push(rebuilt);
+    expect(calls.length === 12 && rebuilt.compositing.maskOffset === 0 && rebuilt.surfaces === second.surfaces,
+      'Local rebuild made a request or altered the scene');
+    for (const scene of [second, rebuilt]) {
+      for (const [key, expected] of [['whitePlateBlob', shadows], ['reflectionBlob', glare]]) {
+        const actual = await nativeMaskPixels(scene.layers[key]);
+        expect(actual.every((value, i) => value === expected[i]), 'Source affected ' + key);
+      }
+    }
+    const updated = await regenerateMap('fixture', first, 'black');
+    scenes.push(updated);
+    expect(calls.length === 13 && calls.at(-1) === 'black' && !updated.layers.perception.errors.black &&
+      updated.layers.masterBlob === first.layers.masterBlob,
+      'Unexpected reflection regeneration');
+    missing = true;
+    const fallback = await build('#111');
+    const white = await nativeMaskPixels(fallback.layers.whitePlateBlob);
+    const black = await nativeMaskPixels(fallback.layers.reflectionBlob);
+    expect(fallback.layers.perception.errors.white && white.every(v => v === 255)
+      && black.every((v, i) => v === (i % 4 === 3 ? 255 : 0)), 'Unsafe fallback');
+    const neutral = await nativeMaskPixels(fallback.layers.masterBlob);
+    expect(fallback.layers.perception.template === 'neutral' && at(neutral, 128) === 255 &&
+      at(neutral, 410) === 221 && at(neutral, 12) === 221, 'Incorrect neutral template');
+    missing = false;
+    const recovered = await regenerateMap('fixture', fallback, 'white');
+    scenes.push(recovered);
+    expect(recovered.layers.perception.template === 'white' &&
+      at(await nativeMaskPixels(recovered.layers.masterBlob), 128) === 144, 'Stale template after regeneration');
+    return { independent: true, material: true, reflections: true, local: true, neutralFallback: true, regenerated: true };
+  } finally {
+    window.fetch = orig;
+    for (const scene of scenes) releaseSceneUrls(scene, []);
+  }
+}
+
+export async function checkBlankTemplate() {
+  const { scene, mediaByElementId } = await fixture();
+  const scenes = [scene];
+  const at = (rgba, x, y) => rgba[4 * (640 * y + x)];
+  try {
+    const photo = await png(640, 400, ctx => fill(ctx, '#123456'));
+    const mask = await png(640, 400, ctx => {
+      fill(ctx, '#fff', 72, 48, 496, 304);
+      ctx.clearRect(400, 104, 28, 70);
+    });
+    const legacy = {
+      ...scene, compositing: { ...scene.compositing, filmStrength: 0, maskOffset: -4 },
+      layers: { ...scene.layers, masterBlob: photo, maskBlob: mask, objectMaskBlob: undefined,
+        perception: { ...scene.layers.perception, template: undefined } },
+    };
+    const open = async (item) => {
+      const archive = await exportMockupArchive(item, { includeArtwork: true });
+      const restored = (await importMockupProject(archive.blob)).scenes[0];
+      scenes.push(restored);
+      return restored;
+    };
+    const restored = await open(legacy);
+    const reopened = await open(restored);
+    for (const item of [restored, reopened]) {
+      const base = await nativeMaskPixels(item.layers.masterBlob);
+      expect(item.layers.perception.template === 'white' && at(base, 68, 150) === 255 &&
+        at(base, 180, 170) === 255 && at(base, 410, 125) === 18 && at(base, 38, 170) === 18,
+        'Unsafe saved template or changed background');
+    }
+    for (const bitmap of mediaByElementId.values()) bitmap.close();
+    const transparent = await png(640, 400, ctx => fill(ctx, '#00fa', 0, 0, 60, 60));
+    for (const id of mediaByElementId.keys()) mediaByElementId.set(id, await createImageBitmap(transparent));
+    const options = { scene: reopened, mediaByElementId };
+    const { canvas } = await renderMockupCanvas(options);
+    const rendered = canvas.getContext('2d').getImageData(0, 0, 640, 400).data;
+    expect(at(rendered, 68, 150) >= 250 && at(rendered, 180, 170) >= 250 &&
+      at(rendered, 410, 125) < 25, 'Printed content under transparent artwork');
+    const psd = await exportLayeredMockupPsd(options);
+    const doc = readPsd(await psd.blob.arrayBuffer(), { useImageData: true, skipThumbnail: true });
+    const base = doc.children[0].children.find(layer => layer.name === 'Base photo').imageData.data;
+    expect(at(base, 68, 150) === 255 && at(base, 180, 170) === 255, 'PSD retained the old base');
+    return { migrated: true, reopened: true, transparent: true, psd: true };
+  } finally {
+    mediaByElementId.forEach(bitmap => bitmap.close());
+    scenes.forEach(item => releaseSceneUrls(item, []));
+  }
+}
+
+export async function checkMaskRecovery() {
+  await checkRecoveredMask(ctx => {
+    fill(ctx, 'white', 64, 40, 512, 320);
+    ctx.clearRect(400, 104, 28, 70);
+    fill(ctx, 'white', 8, 8, 18, 18);
+  });
+  // Cover a foreground obstruction, omit the second face, or change framing.
+  await checkRecoveredMask(ctx => fill(ctx, 'white', 64, 40, 512, 320));
+  await checkRecoveredMask(ctx => fill(ctx, 'white', 64, 40, 256, 320));
+  await checkRecoveredMask(ctx => fill(ctx, 'white'), 400);
+  return true;
+}
+
+async function checkRecoveredMask(draw, width = 640) {
+  const { masterBlob, maps } = await pageImages(640);
+  maps.mask = (await blobToBase64(await png(width, 400, draw))).base64;
+  const orig = window.fetch;
+  const calls = [], stages = [];
+  let scene, restored;
+  try {
+    window.fetch = async (url, opts) => {
+      if (new URL(url, location.href).hostname !== 'generativelanguage.googleapis.com') return orig(url, opts);
+      const payload = JSON.parse(opts.body);
+      if (payload.contents) return generatedPart({ text: JSON.stringify(pages) });
+      const key = requestedMap(payload.input[1].text);
+      calls.push(key);
+      return mapResponse(maps[key]);
+    };
+    scene = await buildSceneFromPhoto({ masterBlob, apiKey: 'fixture', subject: 'box', onProgress: p => stages.push(p) });
+    expect(calls.length === 6 && new Set(calls).size === 6 && !calls.includes('mask') &&
+      !Object.keys(scene.layers.perception.errors).length, 'Unexpected map request or incomplete scene');
+    expect(stages.find(p => p.label === 'Creating print mask').subject === 'book', 'Incorrect category');
+    expect(stages.some(p => p.label === 'Tracing the cutout' && p.subject === 'book'), 'Missing cutout status');
+    expect(stages.every((p, i) => !i || p.percent >= stages[i - 1].percent), 'Map progress went backwards');
+    expect(scene.layers.perception.maskSource === 'regions' && !scene.layers.perception.maps.mask, 'Invalid mask retained');
+    expect(inspectionLayers(scene)[5].blob && !inspectionLayers(scene).some(l => l.key === 'mask'),
+      'Unavailable source shown instead of the resolved mask');
+    const local = scene.layers.maskBlob;
+    const rejected = await regenerateMap('fixture', scene, 'mask').then(() => false, e => /mask/i.test(e.message));
+    expect(rejected && calls.length === 7 && calls.at(-1) === 'mask' && local === scene.layers.maskBlob &&
+      !scene.layers.perception.maps.mask, 'A failed manual mask replaced local coverage');
+    const { blob } = await exportMockupArchive(scene, { includeArtwork: false });
+    restored = (await importMockupProject(blob)).scenes[0];
+    expect(restored.surfaces.length === 2 && restored.layers.perception.maskSource === 'regions', 'Invalid saved coverage');
+    const pixels = await nativeMaskPixels(restored.layers.maskBlob);
+    const channel = (x, y, k) => pixels[4 * (640*y + x) + k];
+    expect(channel(140, 80, 3) === 255 && channel(480, 80, 3) === 255 &&
+      channel(140, 80, 1) !== channel(480, 80, 1), 'Missing face or boundary');
+    expect(!channel(14, 14, 3) && !channel(410, 140, 3), 'Unexpected coverage');
+    return true;
+  } finally {
+    window.fetch = orig;
+    if (scene) releaseSceneUrls(scene, []);
+    if (restored) releaseSceneUrls(restored, []);
+  }
+}
+
 export async function checkRejectedMapRetry() {
   const { masterBlob, sourceMask, maps } = await pageImages(640);
   const orig = window.fetch;
@@ -255,23 +589,25 @@ export async function checkRejectedMapRetry() {
     apiKey: 'fixture', masterBlob, onProgress: () => {},
     onPass: (kind, blob) => passes.push({ kind, blob }),
   };
-  let scene;
+  let scene, fallback;
   try {
-    let failure;
-    try {
-      scene = await buildSceneFromPhoto(request);
-    } catch (error) {
-      failure = error.message;
-    }
-    expect(calls.join(',') === 'structure,regions,mask', 'Repeated a rejected map without user retry');
+    fallback = await buildSceneFromPhoto(request);
+    const failure = await regenerateMap('fixture', fallback, 'mask').then(() => '', e => e.message);
+    expect(fallback.layers.perception.maskSource === 'regions' && !fallback.layers.perception.maps.mask,
+      'Rejected mask must use validated surface IDs');
+    expect(calls.slice(0, 3).join(',') === 'structure,regions,white' && calls.at(-1) === 'mask' &&
+      calls.length === 8 && new Set(calls).size === 8, 'Rejected mask caused a retry or skipped another map');
     expect(failure?.includes(mapNames.mask) && failure.includes('HTTP 400') && /output settings/i.test(failure),
       'Missing rejected map name, HTTP status or reason');
     expect(!failure.includes(privateEcho) && !failure.includes('response_format'), 'Raw provider error leaked');
-    expect(passes.length === 1 && passes[0].kind === 'regions', 'Wrong passes before the rejected mask');
+    expect(passes.length === 7 && new Set(passes.map(p => p.kind)).size === 7 &&
+      passes.every(({ kind, blob }) => blob instanceof Blob &&
+        blob === (kind === 'mask' ? fallback.layers.maskBlob : fallback.layers.perception.maps[kind])),
+      'Missing or duplicate passes on recovery');
 
-    // Simulate the explicit Retry action on the same master and resume the pipeline.
-    scene = await buildSceneFromPhoto(request);
-    expect(calls[3] === 'mask' && calls.length === 9 && new Set(calls).size === 8 && masks.length === 2,
+    // Only an explicit Retry in Layers can make another paid mask request.
+    scene = await regenerateMap('fixture', fallback, 'mask');
+    expect(calls.at(-1) === 'mask' && calls.length === 9 && masks.length === 2,
       'Retry did not reuse completed requests ' + JSON.stringify(calls));
     const [initial, retry] = masks;
     expect(initial.pathname.endsWith('/interactions') && retry.pathname.endsWith(':generateContent'),
@@ -279,18 +615,20 @@ export async function checkRejectedMapRetry() {
     const { imageConfig } = retry.payload.generationConfig;
     expect(imageConfig.background === 'TRANSPARENT' && imageConfig.imageSize === initial.payload.response_format.image_size &&
       !('imageOutputOptions' in imageConfig), 'Retry lost transparency, resolution or compatible settings');
-    expect(retry.payload.contents[0].parts[0].inlineData.data === initial.payload.input[0].data,
-      'Settings retry changed the reference');
+    const cleaned = await createImageBitmap(fallback.layers.masterBlob);
+    const reference = await encodeBitmap(cleaned, 2048, 'reference');
+    cleaned.close();
+    expect(retry.payload.contents[0].parts[0].inlineData.data === (await blobToBase64(reference)).base64,
+      'Studio retry should use the cleaned reference');
     expect(scene.layers.perception.maskSource === 'mask' && !Object.keys(scene.layers.perception.errors).length,
       'Retry failed to recover the scene');
     compareAlpha(await nativeMaskPixels(sourceMask), await nativeMaskPixels(scene.layers.maskBlob), 'Recovered mask');
-    const delivered = passes.slice(1);
-    expect(delivered.length === 7 && new Set(delivered.map(({ kind }) => kind)).size === 7 &&
-      delivered.every(({ kind, blob }) => blob instanceof Blob && blob === scene.layers.perception.maps[kind]),
-      'Missing or duplicate passes on recovery');
+    expect(passes.every(({ kind, blob }) => kind === 'mask' || blob === scene.layers.perception.maps[kind]),
+      'Manual mask retry changed unrelated maps');
     return { failure, calls, passes: passes.map(({ kind }) => kind) };
   } finally {
     window.fetch = orig;
+    if (fallback) releaseSceneUrls(fallback, []);
     if (scene) releaseSceneUrls(scene, []);
   }
 }
@@ -323,7 +661,7 @@ export async function checkOversizeMapRetry() {
     if (['regions', 'mask', 'cutout'].includes(key)) {
       const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
       const type = parts[0].mime_type ?? parts[0].inlineData.mimeType;
-      expect(type === 'image/jpeg', 'Expected a compact 4K photo reference');
+      expect(type === (key === 'cutout' ? 'image/png' : 'image/jpeg'), 'Wrong reference format');
       const { width } = await loadImageDimensions(new Blob([bytes], { type }));
       const size = payload.response_format?.image_size ?? payload.generationConfig.imageConfig.imageSize;
       inputs.push({ key, width, size });
@@ -337,10 +675,11 @@ export async function checkOversizeMapRetry() {
     expect(calls.join(',') === 'structure,regions' && failure?.includes('Surface IDs') &&
       failure.includes('HTTP 400') && failure.includes('4K'), 'Missing 4K rejection or automatic retry');
     scene = await buildSceneFromPhoto(request);
-    expect(scene.masterWidth === 4096 && inputs.length === 4 && inputs[0].width === 4096 &&
-      inputs.slice(1).every(i => i.width === 2048) && inputs.every(i => i.size === '4K'),
+    expect(scene.masterWidth === 4096 && inputs.length === 3 && inputs[0].width === 4096 &&
+      inputs[1].width === 2048 && inputs[2].width <= 640 && !calls.includes('mask') &&
+      inputs.every(i => i.size === '4K'),
       'Input size recovery changed the requested output or master ' + JSON.stringify(inputs));
-    expect(calls.length === 9 && !Object.keys(scene.layers.perception.errors).length, 'Repeating successful maps');
+    expect(calls.length === 8 && !Object.keys(scene.layers.perception.errors).length, 'Repeating successful maps');
     return { failure, inputs };
   } finally {
     window.fetch = orig;
@@ -348,8 +687,67 @@ export async function checkOversizeMapRetry() {
   }
 }
 
+// Exercise real browser codecs, reuse, replacement and repeated saves. A flat
+// fixture would never exercise the photographic branch, so add deterministic grain.
+export async function checkProjectCompression() {
+  const opts = await fixture(640, false, true);
+  const { scene } = opts, opened = [scene];
+  const photo = await png(640, 400, ctx => {
+    const pixels = ctx.createImageData(640, 400);
+    let seed = 7;
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      const v = seed >>> 24;
+      pixels.data.set([v, v >> 1, 255 - v, 255], i);
+    }
+    ctx.putImageData(pixels, 0, 0);
+  });
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const samePixels = async (a, b) => same((await blobToRgba(a)).rgba, (await blobToRgba(b)).rgba);
+  const save = async (scenes, layout = 'carousel') => {
+    const archive = await exportMockupProject({ scenes, activeSceneId: scenes.at(-1).id, layout }, { includeArtwork: true });
+    const restored = await importMockupProject(archive.blob);
+    opened.push(...restored.scenes);
+    expect(restored.layout === layout && restored.activeSceneId === scenes.at(-1).id, 'Lost gallery state');
+    return restored.scenes.at(-1);
+  };
+  try {
+    const source = { ...scene, layers: { ...scene.layers, masterBlob: photo } };
+    const task = prepareImage(photo, 'master');
+    expect(task === prepareImage(photo, 'master'), 'Duplicate encoder job');
+    const first = await save([source]);
+    const prepared = await task;
+    expect(prepared && prepared === await prepareImage(photo, 'master'), 'Did not reuse prepared photo');
+    const result = first.layers.masterBlob;
+    if (result.type === 'image/webp') expect(result.size < photo.size, 'WebP did not reduce photographic data');
+    const dimensions = await loadImageDimensions(result);
+    expect(dimensions.width === 640 && dimensions.height === 400, 'Reduced project size');
+    expect(source.layers.masterBlob === photo, 'Changed live photo');
+    for (const key of ['regions', 'normals', 'depth', 'mask']) {
+      expect(await samePixels(scene.layers.perception.maps[key], first.layers.perception.maps[key]), 'Changed ' + key);
+    }
+    for (const key of ['maskBlob', 'depthBlob', 'objectMaskBlob']) {
+      expect(await samePixels(scene.layers[key], first.layers[key]), 'Changed ' + key);
+    }
+    const artwork = s => s.surfaces[0].elements[0].media.blob;
+    expect(await samePixels(artwork(scene), artwork(first)), 'Changed artwork');
+    const second = await save([first, { ...first, id: 'copy' }], 'masonry');
+    expect(await samePixels(result, second.layers.masterBlob), 'Lost another generation on save');
+    if (result.type === 'image/webp') {
+      const bytes = async b => new Uint8Array(await b.arrayBuffer());
+      expect(same(await bytes(result), await bytes(second.layers.masterBlob)), 'Recompressed the saved WebP');
+    }
+    const changed = await save([scene]);
+    expect(await samePixels(changed.layers.masterBlob, scene.layers.masterBlob), 'Stale photo after replacement');
+    return { original: photo.size, saved: result.size };
+  } finally {
+    for (const item of opened) releaseSceneUrls(item, []);
+    for (const bitmap of opts.mediaByElementId.values()) bitmap.close();
+  }
+}
+
 export async function checkStudio() {
-  const opts = await fixture();
+  const opts = await fixture(640, false, true);
   const { scene, calls } = opts;
   const milestones = [];
   const job = { scene, mediaByElementId: opts.mediaByElementId, includeArtwork: true, maxDimension: 768,
@@ -360,9 +758,18 @@ export async function checkStudio() {
     expect([...opts.mediaByElementId.values()].every(bitmap => bitmap.width > 0), 'Export detached live artwork');
     milestones.length = 0;
   }
-  const archive = await exportEditableProject({ scenes: [scene], activeSceneId: scene.id, layout: 'carousel' }, job);
+  // A file replaced on disk can no longer be decoded, even though its pixels are still in Studio.
+  const media = scene.surfaces[0].elements[0].media;
+  const original = media.blob;
+  media.blob = new Blob(['unreadable'], { type: 'image/png' });
+  const archive = await exportEditableProject({ scenes: [scene], activeSceneId: scene.id, layout: 'carousel' },
+    { ...job, staticBitmapsByElementId: opts.mediaByElementId });
+  media.blob = original;
   checkProgress();
   const reopened = (await importMockupProject(archive.blob)).scenes[0];
+  const recovered = await blobToRgba(reopened.surfaces[0].elements[0].media.blob);
+  expect(recovered.width === 256 && recovered.height === 320 && recovered.rgba[0] === 237,
+    'Could not recover original artwork pixels from the editor');
   expect(
     Object.keys(reopened.layers.perception.maps).length === 7 && reopened.surfaces[1].elements.length === 1,
     'Archive lost maps or art'
@@ -381,7 +788,13 @@ export async function checkStudio() {
   expect(rgb(67, 200)[2] < 115, 'False reflection at high contrast page boundary');
   const blob = await exportDocument({ ...job, kind: 'psd', scenes: [scene] });
   checkProgress();
-  const doc = readPsd(await blob.arrayBuffer(), { useImageData: true, useRawThumbnail: true });
+  const bytes = await blob.arrayBuffer();
+  const doc = readPsd(bytes, { useImageData: true, useRawThumbnail: true });
+  if (typeof CompressionStream !== 'undefined') {
+    const raw = readPsd(bytes, { useRawData: true, skipCompositeImageData: true, skipThumbnail: true });
+    const base = raw.children[0].children.find(layer => layer.name === 'Base photo');
+    expect(base.rawData?.channels.some(channel => channel.compression === 2), 'Missing lossless ZIP channels');
+  }
   expect(doc.imageResources?.thumbnailRaw?.width === 160, 'Missing PSD preview');
   const layers = doc.children[0].children;
   const flatten = (arr) => arr.flatMap((layer) => [layer, ...flatten(layer.children ?? [])]);
@@ -481,7 +894,7 @@ export async function checkEmptyPreview() {
     compositing: { ...scene.compositing, filmStrength: 0 },
     surfaces: scene.surfaces.map((s) => ({ ...s, elements: [], media: undefined })),
   };
-  const source = await nativeMaskPixels(sourceMask);
+  const source = (await appliedMaskPixels(empty)).rgba;
   const canvas = new OffscreenCanvas(640, 400);
   const ctx = new OffscreenCanvas(640, 400).getContext('2d', { willReadFrequently: true });
   const pixels = (image) => {
@@ -557,8 +970,92 @@ export async function checkEmptyPreview() {
   }
 }
 
+export async function checkScreenGlow() {
+  // Matching gray on both sides of the mask makes any change in halo gain
+  // at the boundary measurable without confusing it with a change of albedo.
+  const masterBlob = await png(640, 400, c => {
+    fill(c, '#282828');
+    fill(c, 'white', 440, 240, 32, 40);
+  });
+  const maskBlob = await png(640, 400, c => {
+    fill(c, 'white', 128, 40, 384, 320);
+    c.clearRect(312, 140, 16, 40);
+  });
+  const art = new OffscreenCanvas(640, 400);
+  const brush = art.getContext('2d');
+  fill(brush, '#282828');
+  fill(brush, '#888', 220, 210, 50, 60);
+  fill(brush, 'white', 40, 100, 45, 100); // hidden by the mask
+  brush.clearRect(430, 230, 54, 60); // exposes a white part of the photo
+  const corners = [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
+  const surface = {
+    id: 1, label: '01', aspectRatio: 1.6, corners, bbox: [0, 0, 1, 1],
+    invHomography: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    elements: [{ id: 'display', x: .5, y: .5, width: 1, height: 1, rotation: 0, opacity: 1, media: { kind: 'image' } }],
+  };
+  const scene = {
+    id: 'glow', geometryMode: 'planar_single', material: 'glass_screen',
+    masterWidth: 640, masterHeight: 400, crop: { x: 0, y: 0, w: 1, h: 1 },
+    surfaces: [surface], layers: { masterBlob, maskBlob, whitePlateBlob: await png(640, 400, c => fill(c, 'white')) },
+    compositing: { shadowStrength: .3, reflectionStrength: 0, maskOffset: 0, dofStrength: 0, filmStrength: 0,
+      displacementStrength: 0, artworkContrast: 1, artworkSaturation: 1, wrapSpan: 1, wrapOffsetU: 0, emissiveBoost: 1 },
+  };
+  const canvas = new OffscreenCanvas(640, 400);
+  const ctx = new OffscreenCanvas(640, 400).getContext('2d', { willReadFrequently: true });
+  const renderer = new MockupGpuRenderer(canvas);
+  const draw = (emissiveBoost, options = {}) => {
+    renderer.render({ ...scene, compositing: { ...scene.compositing, emissiveBoost } }, options);
+    ctx.drawImage(canvas, 0, 0);
+    return ctx.getImageData(0, 0, 640, 400).data;
+  };
+  const at = (x, y = 140) => 4 * (640 * y + x);
+  try {
+    await renderer.loadScene(scene);
+    renderer.uploadSurfaceMedia(0, art, false);
+    const dark = draw(0);
+    expect(draw(1).every((v, i) => v === dark[i]), 'Midtones, hidden art or the photo emitted light');
+    fill(brush, 'white', 134, 110, 12, 60);
+    fill(brush, '#00ffff', 280, 150, 80, 20);
+    renderer.uploadSurfaceMedia(0, art, false);
+    const off = draw(0), on = draw(1), exported = draw(1, { supersample: true });
+    const lift = x => on[at(x)] - off[at(x)];
+    expect(lift(127) > 5 && lift(128) >= lift(127) && lift(128) - lift(127) < 12, 'Glow cut at mask edge');
+    expect(lift(149) > 10 && lift(127) > lift(100), 'Missing local halo or falloff');
+    expect(on[at(320, 160) + 1] > on[at(320, 160)] + 10, 'Colored glow missed the foreground occluder');
+    const edge = at(127);
+    const normal = draw(.14);
+    expect(normal[edge] > off[edge] && normal[edge] < on[edge], 'Glow slider did not scale the halo');
+    expect(Math.abs(on[edge] - exported[edge]) <= 1, 'Export changed glow at mask edge');
+    const crop = draw(1, { viewRect: [0, 0, .2, 1] });
+    expect(Math.abs(crop[at(637)] - on[at(127)]) <= 1, 'Off-tile light was lost');
+    const job = { scene, mediaByElementId: new Map([['display', art]]) };
+    const still = (await renderMockupCanvas(job)).canvas.getContext('2d').getImageData(0, 0, 640, 400).data;
+    const { blob } = await exportLayeredMockupPsd(job);
+    const psd = readPsd(await blob.arrayBuffer(), { useImageData: true, skipThumbnail: true });
+    const finish = psd.children[0].children.at(-1);
+    const glow = finish.children.at(-1);
+    expect(glow.name === 'Screen Glow' && glow.blendMode === 'screen' && !finish.mask && !glow.clipping,
+      'Missing independent Screen Glow layer');
+    for (const x of [127, 128, 149]) {
+      const k = at(x);
+      const result = off[k] + (255 - off[k]) * glow.imageData.data[k] / 255;
+      expect(Math.abs(result - still[k]) <= 1 && Math.abs(psd.imageData.data[k] - still[k]) <= 1,
+        'PSD glow diverged from still at ' + x);
+    }
+    scene.surfaces = [{ ...surface, placements: [{ ...surface, shape: 'plane' }] }];
+    expect(Math.abs(draw(1)[edge] - on[edge]) <= 1, 'Shared screen projection changed glow');
+    scene.surfaces = [{ ...surface, material: 'matte_paper' }];
+    expect(draw(1)[edge] === off[edge], 'Printed surface emitted light');
+    scene.surfaces = [{ ...surface, elements: [] }];
+    expect(draw(1, { previewBlank: true })[edge] === off[edge], 'Empty preview emitted light');
+    return { outside: lift(127), inside: lift(128), nearStroke: lift(149) };
+  } finally {
+    renderer.dispose();
+  }
+}
+
 export async function checkMaskOffset() {
-  const opts = await fixture();
+  const opts = await fixture(640, false, true);
   const { scene, mediaByElementId } = opts;
   const original = await nativeMaskPixels(opts.sourceMask);
   const at = (x, y = 200) => 4 * (640 * y + x);
@@ -632,6 +1129,91 @@ export async function checkMaskOffset() {
   expect(coverage.imageData.data[at(578)] > 240 && coverage.imageData.data[at(402, 140)] > 240,
     'PSD coverage does not include expansion');
   return { offset: reopened.compositing.maskOffset, pageMasks: pages.length, originalPreserved: true };
+}
+
+export async function checkCutoutRegistration() {
+  const analysis = {
+    geometryMode: 'planar_single', material: 'glass_screen', surfaceCount: 1,
+    placements: [{ object: 1, product: 'smartphone', role: 'screen', description: 'right display',
+      shape: 'plane', corners: [[625,200],[750,200],[750,600],[625,600]] }],
+  };
+  const { maps } = await pageImages(640);
+  const encode = async draw => (await blobToBase64(await png(640, 400, draw))).base64;
+  const print = c => {
+    fill(c, 'red', 400, 80, 80, 160);
+    fill(c, 'black', 400, 140, 20, 30);
+  };
+  maps.regions = await encode(c => { fill(c, 'black'); print(c); });
+  maps.white = await encode(c => {
+    fill(c, '#eee');
+    fill(c, '#123456', 394, 74, 92, 172);
+    fill(c, 'white', 400, 80, 80, 160);
+  });
+  const masterBlob = await png(640, 400, c => fill(c, '#654321'));
+  const enlarged = await encode(c => {
+    fill(c, 'black');
+    fill(c, 'white', 290, 10, 220, 380);
+    fill(c, 'red', 300, 20, 200, 360);
+  });
+  const aligned = await encode(c => {
+    fill(c, 'black');
+    fill(c, 'white', 394, 74, 92, 172);
+    print(c);
+    fill(c, 'black', 394, 140, 6, 30);
+  });
+  const orig = window.fetch, scenes = [], passes = [];
+  let requests = 0;
+  window.fetch = async (url, opts) => {
+    if (new URL(url, location.href).hostname !== 'generativelanguage.googleapis.com') return orig(url, opts);
+    const payload = JSON.parse(opts.body);
+    if (payload.contents) return generatedPart({ text: JSON.stringify(analysis) });
+    const key = requestedMap(payload.input[1].text);
+    if (key === 'cutout') {
+      requests++;
+      expect(!payload.response_format.background, 'Requested transparent, auto-framed product');
+    }
+    return mapResponse(maps[key]);
+  };
+  try {
+    maps.cutout = enlarged;
+    const first = await buildSceneFromPhoto({ masterBlob, apiKey: 'fixture', onProgress() {}, onPass: k => passes.push(k) });
+    scenes.push(first);
+    expect(requests === 1 && !passes.includes('cutout') && first.layers.perception.errors.cutout?.includes('align') &&
+      !first.layers.objectMaskBlob && !first.layers.objectBbox && !first.layers.perception.maps.cutout,
+      'Applied, displayed or automatically retried a misregistered cutout');
+    const at = (x, y) => 4 * (640 * y + x);
+    expect((await nativeMaskPixels(first.layers.masterBlob))[at(330, 110)] === 0x65,
+      'Oversized cutout contaminated the blank template');
+    maps.cutout = aligned;
+    const good = await regenerateMap('fixture', first, 'cutout');
+    scenes.push(good);
+    const matte = await nativeMaskPixels(good.layers.objectMaskBlob);
+    const photo = await nativeMaskPixels(good.layers.perception.maps.cutout);
+    compareAlpha(matte, photo, 'RGBA cutout');
+    expect(photo[at(397, 100)] === 0x12 && photo[at(440, 130) + 3] === 255 &&
+      photo[at(405, 150) + 3] === 0 && photo[at(330, 110) + 3] === 0 &&
+      good.layers.objectBbox[0] === 394 / 640, 'Lost the bezel, occlusion or original margins');
+    maps.cutout = enlarged;
+    let failure;
+    try { await regenerateMap('fixture', good, 'cutout'); } catch (e) { failure = e.message; }
+    expect(failure?.includes('align') && !good.layers.perception.errors.cutout &&
+      good.layers.objectMaskBlob && requests === 3, 'Failed retry replaced a working mask');
+    const old = await png(640, 400, c => fill(c, 'white', 290, 10, 220, 380));
+    for (const objectMaskBlob of [good.layers.objectMaskBlob, old]) {
+      const archive = await exportMockupArchive({ ...good, transparentBg: true,
+        layers: { ...good.layers, objectMaskBlob } }, { includeArtwork: false });
+      const reopened = (await importMockupProject(archive.blob)).scenes[0];
+      scenes.push(reopened);
+      expect(reopened.transparentBg === (objectMaskBlob !== old) &&
+        !!reopened.layers.objectBbox === reopened.transparentBg &&
+        !!reopened.layers.objectMaskBlob === reopened.transparentBg, 'Saved cutout not verified');
+    }
+    expect(requests === 3, 'Reopening the project sent another request');
+    return { requests, aligned: true, badRetryRejected: true, savedCutoutsChecked: true };
+  } finally {
+    window.fetch = orig;
+    for (const scene of scenes) releaseSceneUrls(scene, []);
+  }
 }
 
 export async function checkCutoutPsd() {
@@ -720,6 +1302,7 @@ export async function checkLargePsd(width, save = false) {
 
 export async function checkPreviews() {
   const { generateVariations } = await import('../src/engine/gemini/pipeline.ts');
+  const progress = [];
   const sheet = await png(4096, 3072, (c) => {
     for (let y = 0; y < 4; y++)
       for (let x = 0; x < 4; x++) {
@@ -742,8 +1325,9 @@ export async function checkPreviews() {
       apiKey: 'fixture',
       aspectRatio: '4:3',
       prompt: 'blank postcards',
-      onProgress: () => {},
+      onProgress: p => progress.push(p),
     });
+    expect(progress.at(-1).percent === 100 && progress.at(-1).label === '16 previews ready', 'Stale preview status');
     expect(
       calls === 1 &&
         variations.length === 16 &&
@@ -840,18 +1424,18 @@ export async function checkMaterials() {
   });
   const analysis = { ...pages, placements: regions, surfaceCount: regions.length };
   const draw = (c, type) => {
-    const transparent = type === 'mask' || type === 'object';
-    if (!transparent) fill(c, type === 'labels' ? '#000' : '#191919');
+    const transparent = type === 'mask';
+    if (!transparent) fill(c, type === 'labels' || type === 'object' ? '#000' : '#191919');
     for (let i = 0; i < parts.length; i++) {
       const x = 25.6 + i * 67.2;
       const screen = parts[i][2] === 'screen';
-      c.fillStyle = type === 'labels' ? 'rgb(' + colors[i].join(',') + ')' : '#fff';
+      c.fillStyle = type === 'labels' ? 'rgb(' + colors[i].join(',') + ')' : type === 'object' ? 'red' : '#fff';
       c.beginPath();
       c.roundRect(x, 60, 54.4, 280, screen ? 12 : 0);
       c.fill();
       if (screen) {
         if (transparent) c.clearRect(x + 16, 66, 22, 16);
-        else fill(c, type === 'labels' ? '#fff' : '#191919', x + 16, 66, 22, 16);
+        else fill(c, type === 'labels' || type === 'object' ? '#fff' : '#191919', x + 16, 66, 22, 16);
       }
     }
     if (type === 'mask') {
@@ -890,8 +1474,14 @@ export async function checkMaterials() {
   };
   try {
     const scene = await buildSceneFromPhoto({ apiKey: 'fixture', masterBlob, onProgress: () => {} });
-    expect(new Set(calls).size === 7 && calls.length === 7, 'Unexpected material maps ' + JSON.stringify(calls));
-    await checkSourceMask(scene, sourceMask, 25, 200);
+    expect(new Set(calls).size === 6 && calls.length === 6 && !calls.includes('mask'),
+      'Unexpected material maps ' + JSON.stringify(calls));
+    const local = await nativeMaskPixels(scene.layers.maskBlob);
+    expect(local.some((v, i) => i % 4 === 3 && v > 0 && v < 255), 'Rounded edges were not refined');
+    expect(!local[4 * (73 * 640 + 52) + 3], 'Local mask covered the notch');
+    const dedicated = await regenerateMap('fixture', scene, 'mask');
+    await checkSourceMask(dedicated, sourceMask, 25, 200);
+    releaseSceneUrls(dedicated, [scene]);
     expect(scene.surfaces.length === 8 && scene.surfaces[0].placements.length === 2, 'Wrong grouping');
     const mediaByElementId = new Map();
     const palette = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#00ffff', '#ff00ff', '#12ff31', '#ff1117'];

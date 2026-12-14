@@ -1,9 +1,13 @@
+import { refitArtwork } from './three/boxGeometry';
 import type { ArtworkMedia, MockupProject, MockupScene } from '../types/mockup';
 
 export function shareArtwork(target: MockupScene, source: MockupScene): MockupScene {
   return { ...target, surfaces: target.surfaces.map((surface, index) => {
     const shared = surface.artworkKey ? source.surfaces.find((s) => s.artworkKey === surface.artworkKey) ?? source.surfaces.find((s, i) => !s.artworkKey && i === index) : source.surfaces[index];
     if (!shared) return surface;
+    if (surface.boxTurn !== undefined) {
+      return { ...surface, elements: refitArtwork(shared, surface.aspectRatio), media: shared.media };
+    }
     return { ...surface, elements: shared.elements, media: shared.media, aspectRatio: shared.aspectRatio };
   }) };
 }

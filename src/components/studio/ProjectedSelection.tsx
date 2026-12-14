@@ -2,7 +2,7 @@ import { Icon } from '../Icons';
 import React from 'react';
 import { designTokens } from '../../design/tokens';
 import { canvasElementCorners, type CanvasPoint, type ElementHandle, type SnapGuides } from '../../engine/canvasInteraction';
-import type { CanvasElement } from '../../types/mockup';
+import type { ArtworkPlacement, CanvasElement } from '../../types/mockup';
 
 export interface ProjectedSelectionGeometry {
   corners: CanvasPoint[];
@@ -12,9 +12,27 @@ export interface ProjectedSelectionGeometry {
   outline?: CanvasPoint[];
 }
 
+// Outside a cylindrical label there is no measured surface. Sampling that
+// extension as a polyline creates sharp steps at the silhouette. Draw a smooth
+// arc through the three actual handle positions, allowing for foreshortening.
+function cylinderEdge(a: CanvasPoint, mid: CanvasPoint, b: CanvasPoint) {
+  const left = Math.hypot(mid.x - a.x, mid.y - a.y);
+  const right = Math.hypot(b.x - mid.x, b.y - mid.y);
+  const t = left / (left + right);
+  if (!(t > 0.001 && t < 0.999)) return [a, mid, b];
+  const point = (s: number, key: 'x' | 'y') => {
+    const offset = mid[key] - (a[key] * (1 - t) + b[key] * t);
+    return a[key] * (1 - s) + b[key] * s + offset * s * (1 - s) / (t * (1 - t));
+  };
+  return Array.from({ length: 33 }, (_, i) => {
+    const s = i <= 16 ? t * i / 16 : t + (1 - t) * (i - 16) / 16;
+    return { x: point(s, 'x'), y: point(s, 'y') };
+  });
+}
+
 export function projectSelection(
   element: CanvasElement, aspect: number, project: (u: number, v: number) => CanvasPoint,
-  snap?: SnapGuides, curved = false,
+  snap?: SnapGuides, shape: ArtworkPlacement['shape'] = 'plane',
 ): ProjectedSelectionGeometry {
   const uv = canvasElementCorners(element, aspect);
   const corners = uv.map(p => project(p.x, p.y));
@@ -27,12 +45,17 @@ export function projectSelection(
   const { rotateOffset, rotate: diameter } = designTokens.selection;
   const scale = (rotateOffset - diameter / 2) / Math.max(1, Math.hypot(dx, dy));
   const rotate = { x: top.x + dx * scale, y: top.y + dy * scale };
-  const line = (a: CanvasPoint, b: CanvasPoint) => {
-    const steps = curved ? 16 : 1;
+  const line = (a: CanvasPoint, b: CanvasPoint, edge?: number) => {
+    if (shape === 'cylinder') {
+      return edge === undefined
+        ? cylinderEdge(project(a.x, a.y), project((a.x + b.x) / 2, (a.y + b.y) / 2), project(b.x, b.y))
+        : cylinderEdge(corners[edge], mids[edge], corners[(edge + 1) % 4]);
+    }
+    const steps = shape === 'fold' ? 16 : 1;
     return Array.from({ length: steps + 1 }, (_, i) =>
       project(a.x + (b.x - a.x) * i / steps, a.y + (b.y - a.y) * i / steps));
   };
-  const outline = curved ? uv.flatMap((a, i) => line(a, uv[(i + 1) % 4]).slice(0, -1)) : undefined;
+  const outline = shape === 'plane' ? undefined : uv.flatMap((a, i) => line(a, uv[(i + 1) % 4], i).slice(0, -1));
   const guides: CanvasPoint[][] = [];
   const u = snap?.vCenter ? .5 : snap?.vEdge, v = snap?.hCenter ? .5 : snap?.hEdge;
   if (u !== undefined) guides.push(line({ x: u, y: 0 }, { x: u, y: 1 }));

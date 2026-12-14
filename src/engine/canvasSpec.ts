@@ -1,3 +1,4 @@
+import { boardAspect } from './placements';
 import { designTokens } from '../design/tokens';
 import type { MockupScene, MockupSurface } from '../types/mockup';
 
@@ -49,7 +50,7 @@ export function computeCanvasSpec3x(scene: MockupScene, surface: MockupSurface):
   const rightPx = Math.hypot((br.x - tr.x) * mw, (br.y - tr.y) * mh);
   const masterSurfLong = Math.max(topPx, bottomPx, leftPx, rightPx, 600);
 
-  const aspect = Math.max(0.2, Math.min(5, surface.aspectRatio || 1));
+  const aspect = boardAspect(surface.aspectRatio);
 
   // Crisp 1x design artboard (long edge 1000..1360px so 3x is 3000..4080px, staying within mobile Safari's 16.7MP canvas cap!)
   const baseLong1x = Math.min(1360, Math.max(1000, Math.ceil(masterSurfLong / 3 / 10) * 10));

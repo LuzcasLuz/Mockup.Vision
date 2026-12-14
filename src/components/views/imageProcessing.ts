@@ -4,9 +4,9 @@ import { create } from 'zustand';
 import { beginLoad, useAppStore } from '../../store/useAppStore';
 import { createBatchProgress, processBatch, type BatchIssue, type BatchDecision } from '../../engine/imageBatch';
 import { checkProjectSize } from '../../engine/projectLimits';
-import { ensureGeminiAccess, GeminiAccessError, upscaleNanoBananaAsync } from '../../engine/gemini/client';
+import { subjectFromText } from '../../engine/progressSubject';
+import { ensureGeminiAccess, GeminiAccessError } from '../../engine/gemini/client';
 import { releaseSceneUrls } from '../../engine/project';
-import { imagePixels, loadImageDimensions } from '../../engine/imageUtils';
 import { preload3D } from '../studio/LeftArtworkCanvas';
 import { waitForSmoothProgress100 } from './ProgressView';
 import type { MockupScene, ProgressFrame, ProgressInfo } from '../../types/mockup';
@@ -43,6 +43,9 @@ export async function startImageProcessing(inputs: Blob[]) {
 
   if (!await requestAiConsent() || useAppStore.getState().stage !== stage) return;
   const fromTiles = stage === 'select_variation';
+  const subjects = inputs.map(input => fromTiles
+    ? state.variations.find(tile => tile.blob === input)?.subject
+    : input instanceof File ? subjectFromText(input.name) : undefined);
   setErrorMessage(null);
   setProgress({ percent: 1, label: 'Checking\nmodel access' });
   setStage('processing_final');
@@ -58,39 +61,28 @@ export async function startImageProcessing(inputs: Blob[]) {
   let ready: MockupScene[] = [];
   const batchProgress = createBatchProgress(inputs.length, targetResolution);
   const progress = (index: number, info?: ProgressInfo) => {
-    if (current()) setProgress(batchProgress(index, info));
+    if (info?.subject) subjects[index] = info.subject;
+    if (current()) setProgress(batchProgress(index, info && { ...info, subject: subjects[index] }));
   };
   try {
     await ensureGeminiAccess(apiKey);
     if (!current()) return;
-    const { buildSceneFromPhoto, realizeMasterFromVariation } = await import('../../engine/gemini/pipeline');
+    const { buildSceneFromPhoto, prepareMaster } = await import('../../engine/gemini/pipeline');
     ready = await processBatch({
       inputs, active: current, release, decide: pause, onSkip: index => progress(index),
       prepare: async (blob, index) => {
         progress(index, { percent: 1, label: inputs.length === 1 ? 'Preparing your image' : 'Preparing your images' });
-        if (fromTiles) {
-          return realizeMasterFromVariation({
-            apiKey, tileBlob: blob, active: current, aspectRatio: state.aspectRatio,
-            resolution: targetResolution, onPreview: showFrame,
-            onProgress: p => progress(index, { ...p, percent: p.percent * .55 }),
-          });
-        }
-        const dimensions = await loadImageDimensions(blob);
-        if (!current() || Math.max(dimensions.width, dimensions.height) >= (targetResolution === '8K' ? 8192 : 4096)) return blob;
-        progress(index, { percent: 4, label: 'Building\nfine detail' });
-        return upscaleNanoBananaAsync({
-          apiKey, imageBlob: blob, targetSize: targetResolution,
-          prepareImage: async () => {
-            const pixels = await imagePixels(blob, 8192);
-            if (!current()) throw new DOMException('Processing cancelled', 'AbortError');
-            return pixels;
-          },
+        return prepareMaster({
+          apiKey, active: current, resolution: targetResolution, onPreview: showFrame,
+          source: fromTiles ? { kind: 'variation', blob, aspectRatio: state.aspectRatio } : { kind: 'upload', blob },
+          onProgress: p => progress(index, { ...p, percent: p.percent * (fromTiles ? .55 : .2) }),
         });
       },
       process: (masterBlob, index) => {
         showFrame(masterBlob);
         return buildSceneFromPhoto({
-          apiKey, masterBlob, active: current, signal: controller.signal,
+          batchSize: inputs.length,
+          apiKey, masterBlob, resolution: targetResolution, active: current, signal: controller.signal, subject: subjects[index],
           progressBase: fromTiles ? 55 : 20, onProgress: p => progress(index, p),
           onPass: (kind, blob) => showFrame(blob, kind),
         });
@@ -106,8 +98,10 @@ export async function startImageProcessing(inputs: Blob[]) {
     state.openProjectInStudio({
       scenes: ready, activeSceneId: ready[0].id, layout: 'carousel',
     }, { markUnsaved: true });
-    const failed=ready.filter(s=>Object.keys(s.layers.perception?.errors ?? {}).length);
-    if(failed.length) notify('Some maps could not be prepared. Open Layers to inspect and retry them.', 'error');
+    const failed = ready.some(s => Object.keys(s.layers.perception?.errors ?? {}).some(key => key !== 'mask'));
+    if (ready.some(s => s.layers.perception?.template === 'neutral')) {
+      notify('Used plain white for missing lighting. Open Layers → Blank template to generate the white plate.', 'info');
+    } else if (failed) notify('Some maps could not be prepared. Open Layers to inspect and retry them.', 'error');
     ready = [];
   } catch (error) {
     if (!current()) return;

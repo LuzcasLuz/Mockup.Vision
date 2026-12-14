@@ -1,5 +1,5 @@
 import { base64ToBlob, blobToBase64 } from '../imageUtils';
-import type { AspectRatioOption } from '../../types/mockup';
+import type { AspectRatioOption, MapResolution, TargetResolution } from '../../types/mockup';
 
 export const NANO_BANANA_MODEL = 'gemini-nano-banana-3';
 export const VISION_REASONING_MODEL = 'gemini-4-neon';
@@ -150,7 +150,7 @@ export async function generateNanoBananaImage(opts: {
   prompt?: string;
   referenceImages?: Blob[];
   aspectRatio?: AspectRatioOption | string;
-  imageSize?: '1K' | '2K' | '4K' | '8K';
+  imageSize?: TargetResolution;
   background?: 'auto' | 'opaque' | 'transparent';
   task?: 'UPSCALE' | 'SVG_LAYERING';
   thinkingLevel?: 'MINIMAL' | 'MEDIUM' | 'HIGH';
@@ -496,8 +496,8 @@ export async function requestMap(
   apiKey: string,
   reference: Blob,
   prompt: string,
-  cutout = false,
-  imageSize: '2K' | '4K' = '2K',
+  transparent = false,
+  imageSize: MapResolution = '2K',
   compatible = false,
   signal?: AbortSignal
 ) {
@@ -508,7 +508,7 @@ export async function requestMap(
   const vertex = !!key && key === unverifiedVertexKey;
   // A user-initiated retry can also use generateContent for alpha maps.
   // TRANSPARENT guarantees PNG there. Opaque passes need an explicit PNG format.
-  if (vertex || (compatible && cutout)) {
+  if (vertex || (compatible && transparent)) {
     const result = await postMap(generateContentUrl(key, NANO_BANANA_MODEL), key, {
       contents: [{ role: 'user', parts: [{ inlineData: { data: base64, mimeType } }, { text: prompt }] }],
       generationConfig: {
@@ -517,7 +517,7 @@ export async function requestMap(
         imageConfig: {
           imageSize,
           ...(vertex && { imageOutputOptions: { mimeType: 'image/png' } }),
-          ...(cutout ? { background: 'TRANSPARENT' } : {}),
+          ...(transparent ? { background: 'TRANSPARENT' } : {}),
         },
       },
     }, signal);
@@ -539,7 +539,7 @@ export async function requestMap(
         type: 'image',
         mime_type: 'image/png',
         image_size: imageSize,
-        ...(cutout ? { background: 'transparent' } : {}),
+        ...(transparent ? { background: 'transparent' } : {}),
       },
     }, signal);
     const image = result && imageOutputs(result)?.find((p) => p.data && (!p.type || p.type === 'image'));

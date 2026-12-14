@@ -1,4 +1,4 @@
-//! Ultra-fast pure-Rust ZIP (STORE method) encoder & reader for portable `.mockup` files.
+//! Pure-Rust ZIP (STORE method) encoder and reader for portable `.mckp` files.
 //! Zero-compression storage means 4K/8K WebP/PNG blobs pack and unpack in milliseconds!
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -166,7 +166,7 @@ pub fn zip_store_parse_toc(zip_bytes: &[u8], out_entries: &mut [u32]) -> usize {
     let entry_count = read_u16(zip_bytes, eocd_pos + 10) as usize;
     let cd_size = read_u32(zip_bytes, eocd_pos + 12) as usize;
     let cd_offset = read_u32(zip_bytes, eocd_pos + 16) as usize;
-    // Support PNG+ZIP polyglot archives (`.mckp.png`) where a valid PNG preview precedes the ZIP!
+    // A .mckp file can include a PNG preview before the ZIP.
     let base_offset = eocd_pos.saturating_sub(cd_size).saturating_sub(cd_offset);
     let mut cur = base_offset + cd_offset;
     let mut parsed = 0usize;

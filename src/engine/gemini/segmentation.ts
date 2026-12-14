@@ -47,6 +47,7 @@ export function buildRegionPrompt(a: StructuralAnalysis) {
     JSON.stringify(targets),
     'Coordinates are normalized 0..1000, point is [y,x], extent is four approximate [x,y] corners for identification only. Trace actual photo edges, not the quadrilateral.',
     'Include all shaded pixels and reflections on the material. Adjacent printable faces meet exactly without gaps, including both pages at a book gutter. Exclude the page stack, backs and thickness.',
+    'Assign one color per target. Preserve unprintable gaps between objects as pure black.',
     'On a display follow the inside glass boundary around every rounded corner. Exclude the frame, border, bezel, keyboard, camera cutouts, speaker and notch even on a dark screen.',
     'On clothing use only printable front fabric within the intended print zone, preserving the drape. Exclude collar, sleeves, openings and straps.',
     'White #ffffff only where a foreground obstruction covers a print (including camera holes or notches). Known obstructions: ' +
@@ -95,8 +96,10 @@ export function decodeRegions(rgba: Uint8Array, count: number) {
   return { labels, blocked };
 }
 
-/** Read the model's native alpha channel. Surface IDs describe ownership
- * only, never coverage. Reject a bad registration instead of redrawing it. */
+/** Only raised after global alignment, every face and obstructions have passed. */
+export class UnassignedMaskArea extends Error {}
+
+/** Preserve native coverage on every pixel that belongs to a surface. */
 export function readPrintMask(
   rgba: Uint8Array, labels: Uint8Array, blocked: Uint8Array, width: number, count: number
 ) {
@@ -147,14 +150,19 @@ export function readPrintMask(
         (x && owners[p - 1]) || (x + 1 < width ? owners[p + 1] : 0);
       if (!matches[j]) next.push(p);
     }
+    if (next.length === pending.length) break;
     for (let j = 0; j < pending.length; j++) owners[pending[j]] = matches[j];
     pending = next;
   }
-  if (pending.length) throw new Error('The AI mask contains an area without a matching surface. Retry the mask.');
+  // Bound cleanup to 0.1% of confirmed coverage in the applied copy.
+  if (pending.length > Math.max(1, Math.floor(common / 1000))) {
+    throw new UnassignedMaskArea('The print mask extends beyond the detected surfaces.');
+  }
+  for (const i of pending) alpha[i] = 0;
   return { alpha, owners };
 }
 
-/** Compatibility with saved RGB-only maps. In the single red ID format,
+/** Derive coverage from the native Surface IDs. In the single red ID format,
  * red minus the neutral component isolates the model's antialiased edge
  * against either black background or a white camera hole. */
 export function readSavedRegionMask(rgba: Uint8Array, labels: Uint8Array, count: number) {

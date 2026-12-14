@@ -1,3 +1,4 @@
+import { boardAspect } from './placements';
 import { designTokens } from '../design/tokens';
 import { renderSurfaceElementsToCanvas } from './gpu/SurfaceCompositor';
 import type { MockupSurface } from '../types/mockup';
@@ -22,14 +23,17 @@ export function computeFlatNet(surfaces: MockupSurface[], maxWidth: number, maxH
     });
     return { width: x, height, faces };
   }
-  const fw = Math.max(0.2, front.aspectRatio),
-    fh = 1;
-  const top = surfaces[0],
-    side = surfaces[2],
-    left = surfaces[3];
-  const topH = surfaces.length > 1 ? fw / Math.max(0.2, top.aspectRatio) : 0;
-  const sideW = side ? Math.max(0.2, side.aspectRatio) : 0;
-  const leftW = left ? Math.max(0.2, left.aspectRatio) : 0;
+  const ratio = (s: MockupSurface) => {
+    const r = boardAspect(s.aspectRatio);
+    return (s.boxTurn ?? 0) % 2 ? 1 / r : r;
+  };
+  const fw = ratio(front), fh = 1;
+  const top = surfaces[0];
+  const side = surfaces[2]?.role === 'left' ? undefined : surfaces[2];
+  const left = side ? surfaces[3] : surfaces[2];
+  const topH = surfaces.length > 1 ? fw / ratio(top) : 0;
+  const sideW = side ? ratio(side) : 0;
+  const leftW = left ? ratio(left) : 0;
   const rawWidth = leftW + fw + sideW,
     rawHeight = fh + topH;
   const scale = Math.min(maxWidth / rawWidth, maxHeight / rawHeight);
@@ -63,7 +67,13 @@ export async function exportFlatNet(
     renderSurfaceElementsToCanvas(artwork, surface, sources, Math.ceil(Math.max(face.width, face.height)));
     ctx.fillStyle = '#fff';
     ctx.fillRect(face.x, face.y, face.width, face.height);
-    ctx.drawImage(artwork, face.x, face.y, face.width, face.height);
+    const turn = surface.boxTurn ?? 0;
+    const [w, h] = turn % 2 ? [face.height, face.width] : [face.width, face.height];
+    ctx.save();
+    ctx.translate(face.x + face.width / 2, face.y + face.height / 2);
+    ctx.rotate(-turn * Math.PI / 2);
+    ctx.drawImage(artwork, -w / 2, -h / 2, w, h);
+    ctx.restore();
     if (!surface.elements.length) {
       ctx.fillStyle = '#a3a3a3';
       ctx.font = `350 ${Math.max(24, Math.min(face.width, face.height) * 0.12)}px ${designTokens.font.family}`;
@@ -79,8 +89,9 @@ export function hasBoxLayout(surfaces: MockupSurface[]) {
     surfaces.length <= 4 &&
     surfaces.every(
       (s, i) =>
-        s.role === ['top', 'front', 'right', 'left'][i] &&
-        s.placements?.[0].object === surfaces[0].placements?.[0].object
+        (s.role === ['top', 'front', 'right', 'left'][i] ||
+          (i === 2 && surfaces.length === 3 && s.role === 'left')) &&
+        s.placements?.[0]?.object === surfaces[0].placements?.[0]?.object
     )
   );
 }

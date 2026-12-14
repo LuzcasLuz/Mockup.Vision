@@ -7,6 +7,12 @@ const MAX_SURFACES = MAX_PLACEMENTS;
 const ART_UNITS = [5,6,7,8,13,14];
 const GALLERY_TEXTURE_BUDGET = 64 * 1024 * 1024;
 
+export function hasScreenGlow(scene: MockupScene) {
+  return scene.compositing.emissiveBoost > 0 && scene.surfaces.some(
+    surface => (surface.material ?? scene.material) === 'glass_screen' && surface.elements.length > 0
+  );
+}
+
 const VERT_SRC = `#version 300 es
 precision highp float;
 const vec2 POS[4] = vec2[4](
@@ -48,13 +54,13 @@ uniform sampler2D u_art5;
 uniform highp sampler2DArray u_extraArt;
 
 uniform int u_mode; // 0=planar, 1=multi_face_3d, 2=cylindrical, 3=irregular, 4=shared placements
+uniform bool u_boxBleed;
 uniform int u_hasReflection;
 uniform int u_hasUvField;
 uniform int u_hasObjectMask;
 uniform bool u_sourceAlpha;
 uniform int u_hasBloom;
-uniform int u_emissiveOnly; // 1=Pass B0 extracts linear OLED/display radiance inside mask for separable Gaussian bloom
-uniform int u_hdrBloom; // 1=RGBA16F HDR bloom buffer active
+uniform int u_emissiveOnly; // Extract visible screen highlights before diffusion
 uniform int u_transparentBg; // 1=strip background outside hero object cutout mask
 uniform int u_surfaceCount;
 uniform int u_debugView; // 0=composite, 1=overlay, 2=whitePlate, 3=reflection, 4=grid, 5=base, 6=object, 15=UV, 16=coverage
@@ -98,19 +104,26 @@ vec4 sampleBoard(int idx, vec2 uv, vec2 dx, vec2 dy) {
   if(idx==5) return textureGrad(u_art5,uv,dx,dy);
   return textureGrad(u_extraArt,vec3(uv,float(idx-6)),dx,dy);
 }
-vec4 sampleArtSurface(int idx, vec2 uv) {
+vec4 sampleBoardWithBleed(int idx, vec2 uv, vec2 dx, vec2 dy) {
   // Small edge bleed tolerance prevents 1px unmapped slivers on curved/rounded masked borders
   float bleed = u_mode == 4 ? .12 : .02;
-  vec2 cuv = clamp(uv, vec2(0.0), vec2(1.0));
+  vec2 cuv = clamp(uv, 0., 1.);
+  if (any(greaterThan(abs(uv - cuv), vec2(bleed)))) return vec4(0.);
+  // Reflect only the overflow across a rigid edge.
+  return sampleBoard(idx, u_boxBleed ? 2. * cuv - uv : cuv, dx, dy);
+}
+
+vec4 sampleArtSurface(int idx, vec2 uv) {
   if (u_mode == 4) {
     // A jump into a neighboring copy is not a change of texture scale.
     vec2 dx = dFdx(uv), dy = dFdy(uv);
     if (dot(dx, dx) > .0064) dx = vec2(.001, 0.);
     if (dot(dy, dy) > .0064) dy = vec2(0., .001);
-    if (any(greaterThan(abs(uv - cuv), vec2(bleed)))) return vec4(0.);
-    return sampleBoard(idx, cuv, dx, dy);
+    return sampleBoardWithBleed(idx, uv, dx, dy);
   }
-  if (any(greaterThan(abs(uv - cuv), vec2(bleed)))) return vec4(0.);
+  vec2 cuv = clamp(uv, 0., 1.);
+  if (any(greaterThan(abs(uv - cuv), vec2(.02)))) return vec4(0.);
+  if (u_boxBleed) cuv = 2. * cuv - uv;
   if (idx == 0) return texture(u_art0, cuv);
   if (idx == 1) return texture(u_art1, cuv);
   if (idx == 2) return texture(u_art2, cuv);
@@ -132,14 +145,8 @@ vec3 linearToSrgb(vec3 c) {
   return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
 }
 
-/**
- * Extracts 100% real high-frequency surface micro-relief & local fiber/weave orientation
- * directly from the photograph (u_whitePlate fused with edge-guarded full-res u_master).
- * Zero procedural noise — every grain, paper tooth, kraft fleck, and cotton thread comes
- * pixel-for-pixel from the actual photograph!
- * Returns: (microRelief in -1..1, fiberAngleRad, localWhitePlateLuma)
- */
-vec3 samplePhotoSurfaceMicro(vec2 mUv) {
+// Derive grain and fiber direction from the clean lighting map only.
+vec2 sampleSurfaceMicro(vec2 mUv) {
   vec2 wpPx = vec2(1.0) / max(vec2(1.0), vec2(textureSize(u_whitePlate, 0)));
   vec3 wpC = texture(u_whitePlate, mUv).rgb;
   float wpL = dot(wpC, vec3(0.299, 0.587, 0.114));
@@ -152,33 +159,25 @@ vec3 samplePhotoSurfaceMicro(vec2 mUv) {
   float wpAvg = 0.25 * (lR + lL + lD + lU);
   float wpRelief = wpL - wpAvg;
 
-  // Fuse subtle full-resolution native photo micro-grain from u_master (tightly clamped so
-  // high-contrast erased print edges can never ghost, while native 4K/8K paper/fabric tooth shines!)
-  vec2 mPx = vec2(1.0) / max(vec2(1.0), u_masterSize);
-  float mL = dot(texture(u_master, mUv).rgb, vec3(0.299, 0.587, 0.114));
-  float mAvg = 0.25 * (
-    dot(texture(u_master, mUv + vec2(mPx.x * 1.5, 0.0)).rgb, vec3(0.299, 0.587, 0.114)) +
-    dot(texture(u_master, mUv - vec2(mPx.x * 1.5, 0.0)).rgb, vec3(0.299, 0.587, 0.114)) +
-    dot(texture(u_master, mUv + vec2(0.0, mPx.y * 1.5)).rgb, vec3(0.299, 0.587, 0.114)) +
-    dot(texture(u_master, mUv - vec2(0.0, mPx.y * 1.5)).rgb, vec3(0.299, 0.587, 0.114))
-  );
-  float mRelief = clamp(mL - mAvg, -0.055, 0.055);
-  // Only blend native master micro-detail when consistent with whitePlate (suppresses old erased graphic seams)
-  float consistency = 1.0 - smoothstep(0.04, 0.12, abs(mRelief - wpRelief));
-  float combinedRelief = clamp((wpRelief + mRelief * 0.45 * consistency) * 7.2, -1.0, 1.0);
-
-  // Real local fiber/weave tangent direction from Sobel gradient of the photo
+  float relief = clamp(wpRelief * 7.2, -1.0, 1.0);
   float fiberAngle = atan(lD - lU, lR - lL + 1e-5);
-  return vec3(combinedRelief, fiberAngle, wpL);
+  return vec2(relief, fiberAngle);
 }
 
-/**
- * Physically-modeled capillary ink bleed, dot gain & substrate fiber absorption.
- * Driven 100% by the real high-frequency paper/kraft/fabric micro-grain & local fiber direction
- * extracted directly from the photograph (ZERO procedural noise!).
- */
-vec4 sampleArtWithMaterialPhysics(int sIdx, vec2 surfUv, vec2 mUv, float surfAspect) {
+vec4 sampleArtWithMaterialPhysics(int sIdx, vec2 surfUv, vec2 mUv, float surfAspect, int id, vec2 pixel) {
   int material=int(u_artMeta[sIdx].z);
+  int projection = u_mode == 4 ? id : sIdx;
+  if (material == 0 && (u_mode <= 1 || (u_mode == 4 && u_shape[projection].x == 0.))) {
+    // At a mask edge the neighboring fragment may not sample this screen.
+    // Derive the footprint from its homography so a wrong mip can't bleed
+    // unrelated highlights into the last visible pixel.
+    mat3 h = u_invH[projection];
+    float w = (h * vec3(mUv, 1.)).z;
+    if (abs(w) < .00001) return vec4(0.);
+    vec2 dx = (h[0].xy - surfUv * h[0].z) * (pixel.x / w);
+    vec2 dy = (h[1].xy - surfUv * h[1].z) * (pixel.y / w);
+    return sampleBoardWithBleed(sIdx, surfUv, dx, dy);
+  }
   vec4 center = sampleArtSurface(sIdx, surfUv);
   float bleed = clamp(u_shape[sIdx].w, 0.0, 1.0);
   if (bleed <= 0.004 || material == 0) {
@@ -186,7 +185,7 @@ vec4 sampleArtWithMaterialPhysics(int sIdx, vec2 surfUv, vec2 mUv, float surfAsp
   }
 
   vec3 wpC = texture(u_whitePlate, mUv).rgb;
-  vec3 microInfo = samplePhotoSurfaceMicro(mUv);
+  vec2 microInfo = sampleSurfaceMicro(mUv);
   float microGrain = microInfo.x;
   float fiberAngle = microInfo.y;
 
@@ -202,7 +201,7 @@ vec4 sampleArtWithMaterialPhysics(int sIdx, vec2 surfUv, vec2 mUv, float surfAsp
   float radV = bleed * baseRad * fiberMod;
   vec2 radUv = vec2(radV / max(0.35, surfAspect), radV);
 
-  // 8-tap golden-angle capillary gather aligned strictly to the real photo's local fiber angle
+  // 8-tap golden-angle capillary gather aligned strictly to the local fiber angle
   vec3 accRgb = center.rgb * center.a * 1.45;
   float accA = center.a * 1.45;
   float accW = 1.45;
@@ -264,6 +263,12 @@ vec4 sampleArtWithMaterialPhysics(int sIdx, vec2 surfUv, vec2 mUv, float surfAsp
   return vec4(clamp(outRgb, 0.0, 1.0), outA);
 }
 
+vec3 diffuseLighting(vec3 wpLin, float shadow) {
+  return shadow <= 1.0
+    ? mix(vec3(1.0), wpLin, shadow)
+    : pow(max(wpLin, vec3(0.0015)), vec3(shadow));
+}
+
 /**
  * True Linear-Light Physical Compositing:
  * 1. Linear-space chromatic diffuse illumination (preserves warm sunlight & cool sky shadows!)
@@ -274,34 +279,18 @@ vec4 sampleArtWithMaterialPhysics(int sIdx, vec2 surfUv, vec2 mUv, float surfAsp
 vec3 applySurfaceRealism(vec3 baseAlbedo, vec2 mUv, int slot) {
   int material=int(u_artMeta[slot].z);
   vec3 finish=u_shape[slot].yzw;
-  float emission=material==0?u_emissiveBoost:0.;
   vec3 wpSrgb = texture(u_whitePlate, mUv).rgb;
   vec3 albedoLin = srgbToLinear(clamp(baseAlbedo, 0.0, 1.0));
   vec3 wpLin = srgbToLinear(clamp(wpSrgb, 0.0, 1.0));
 
   // 1. Physical diffuse shading & real lighting color temperature in linear space
-  float effShadow = clamp(finish.x * (1.0 - emission * 0.65), 0.0, 1.6);
-  vec3 shadingLin = effShadow <= 1.0
-    ? mix(vec3(1.0), wpLin, effShadow)
-    : pow(max(wpLin, vec3(0.0015)), vec3(effShadow));
+  float effShadow = clamp(finish.x, 0.0, 1.6);
+  vec3 litLin = albedoLin * diffuseLighting(wpLin, effShadow);
 
-  vec3 litLin = albedoLin * shadingLin;
-
-  // Self-illuminated OLED/LCD screen emission resists external shadows & lifts display radiance
-  if (emission > 0.001) {
-    float e = clamp(emission, 0.0, 1.0);
-    litLin = mix(litLin, albedoLin, clamp(e * 0.72, 0.0, 0.92));
-    // Realistic backlit display luminance boost with gentle photographic highlight roll-off
-    vec3 boosted = litLin * (1.0 + e * 0.42);
-    float bPeak = max(boosted.r, max(boosted.g, boosted.b));
-    vec3 bShoulder = boosted / (1.0 + max(vec3(0.0), boosted - 0.85) * 0.48);
-    litLin = mix(boosted, bShoulder, smoothstep(0.78, 1.45, bPeak));
-  }
-
-  // 2. Bidirectional tactile micro-relief extracted strictly from the real photograph
+  // 2. Bidirectional tactile micro-relief from the clean substrate
   //    (fiber crests subtly catch grazing light even on pure black ink; pores deepen shadow relief)
   if (material != 0 && effShadow > 0.02) {
-    vec3 microInfo = samplePhotoSurfaceMicro(mUv);
+    vec2 microInfo = sampleSurfaceMicro(mUv);
     float relief = microInfo.x;
     float matReliefScale = material == 2 ? 0.24   // kraft_cardboard
       : material == 4 ? 0.26                      // woven cotton fabric
@@ -415,7 +404,7 @@ vec4 filterSharedEdge(vec4 art, vec2 mUv, vec4 mask, int id) {
   vec2 uv = placementUv(other, mUv);
   if (any(greaterThan(abs(uv - .5), vec2(.545)))) return art;
   int slot=int(u_bbox[other].x);
-  if (u_artMeta[slot].x < .5) return art;
+  if (u_artMeta[slot].x < .5 || (u_emissiveOnly == 1 && u_artMeta[slot].z != 0.)) return art;
   vec4 adjacent = sampleBoard(slot,clamp(uv,0.,1.),vec2(.0001,0.),vec2(0.,.0001));
   float a = mix(art.a, adjacent.a, weight);
   return vec4(mix(art.rgb * art.a, adjacent.rgb * adjacent.a, weight) / max(.0001, a), a);
@@ -438,51 +427,16 @@ vec2 computeSurfaceUv(int sIdx, vec2 mUv, int placement) {
   return q.xy / max(1e-5, q.z);
 }
 
-/**
- * Pass B0: Extracts pure linear OLED/display radiance strictly inside the editable mask.
- * Dark screen pixels emit ~0 light while saturated colors & bright highlights emit HDR radiance
- * that feeds the 3-tier separable Gaussian optical bloom pyramid (tight / mid / wide).
- */
-vec3 evalEmissivePixel(vec2 mUv) {
-  vec4 maskTex = texture(u_mask, mUv);
-  float alpha = maskTex.a;
-  if (alpha < 0.002) {
-    return vec3(0.0);
-  }
-
-  int sIdx = 0, id = -1;
-  if (u_mode == 4) {
-    id = placementAt(mUv);
-    if(id<0 || id>=u_surfaceCount) return vec3(0.);
-    sIdx=int(u_bbox[id].x);
-    if(u_artMeta[sIdx].z>.5) return vec3(0.);
-  }
-  if (u_mode == 1 && u_surfaceCount > 1) {
-    ivec2 maskDim = textureSize(u_mask, 0);
-    ivec2 mCoord = clamp(ivec2(floor(mUv * vec2(maskDim))), ivec2(0), maskDim - ivec2(1));
-    float exactR = texelFetch(u_mask, mCoord, 0).r;
-    int rawId = int(floor(exactR * 255.0 / 40.0 + 0.5));
-    if (rawId <= 0) return vec3(0.0);
-    sIdx = clamp(rawId - 1, 0, min(u_surfaceCount - 1, 3));
-  }
-
-  bool hasArt = u_artMeta[sIdx].x > 0.5;
-  vec3 emitSrgb = vec3(0.92);
-  if (hasArt) {
-    vec2 surfUv = computeSurfaceUv(sIdx, mUv, id);
-    vec4 artSample = sampleArtSurface(sIdx, surfUv);
-    vec3 masterBg = texture(u_master, mUv).rgb;
-    vec3 artAdj = adjustColor(artSample.rgb);
-    emitSrgb = mix(masterBg * 0.72, artAdj, artSample.a);
-  }
-
-  vec3 emitLin = srgbToLinear(clamp(emitSrgb, 0.0, 1.0));
-  float luma = dot(emitLin, vec3(0.2126, 0.7152, 0.0722));
-  float peakC = max(emitLin.r, max(emitLin.g, emitLin.b));
-  float energy = max(luma, peakC * 0.68);
-  float emitGate = smoothstep(0.006, 0.26, energy);
-  float hdrKick = 1.0 + smoothstep(0.50, 1.0, energy) * (u_hdrBloom == 1 ? 0.75 : 0.0);
-  return emitLin * (0.12 + 0.88 * emitGate) * hdrKick * alpha;
+// Use the visible display color before glass reflections. Let bright saturated
+// colors through the soft threshold without turning midtones into emitters.
+vec3 screenHighlights(vec4 art, float coverage, vec2 mUv, int slot) {
+  vec3 wpLin = srgbToLinear(texture(u_whitePlate, mUv).rgb);
+  float shadow = clamp(u_shape[slot].y, 0., 1.6);
+  vec3 light = srgbToLinear(adjustColor(art.rgb)) * diffuseLighting(wpLin, shadow);
+  float luma = dot(light, vec3(.2126, .7152, .0722));
+  float peak = max(light.r, max(light.g, light.b));
+  float highlight = smoothstep(.32, .78, max(luma, .72 * peak));
+  return light * highlight * art.a * coverage;
 }
 
 // At native resolution or closer the source already contains its pixel
@@ -493,7 +447,9 @@ vec2 sourceUv(vec2 center, vec2 tap, vec2 pixel, vec2 size) {
 }
 
 vec3 evalPixel(vec2 mUv, vec2 center, vec2 pixel) {
-  vec4 master = texture(u_master, sourceUv(center, mUv, pixel, u_masterSize));
+  // The highlight pass uses the same projection and occlusion as the artwork,
+  // with black everywhere that doesn't contribute light.
+  vec4 master = u_emissiveOnly == 1 ? vec4(0.) : texture(u_master, sourceUv(center, mUv, pixel, u_masterSize));
   if (u_debugView == 5) return master.rgb;
   if (u_debugView == 6) {
     vec2 objectUv = sourceUv(center, mUv, pixel, vec2(textureSize(u_objectMask, 0)));
@@ -535,6 +491,7 @@ vec3 evalPixel(vec2 mUv, vec2 center, vec2 pixel) {
     }
 
     if (validFace) {
+      if (u_emissiveOnly == 1 && (u_artMeta[sIdx].z != 0. || u_artMeta[sIdx].x < .5)) return vec3(0.);
       vec2 surfUv = computeSurfaceUv(sIdx, mUv, id);
 
       if (u_debugView == 15) return vec3(clamp(surfUv,0.,1.),0.);
@@ -545,14 +502,15 @@ vec3 evalPixel(vec2 mUv, vec2 center, vec2 pixel) {
         return mix(master.rgb, gridCol, alpha * 0.9);
       }
 
-      float surfAspect = max(0.2, u_artMeta[sIdx].y);
+      float surfAspect = max(0.1, u_artMeta[sIdx].y);
       bool hasArt = u_artMeta[sIdx].x > 0.5;
-      vec4 artSample = hasArt ? sampleArtWithMaterialPhysics(sIdx, surfUv, mUv, surfAspect) : vec4(0.0);
+      vec4 artSample = hasArt ? sampleArtWithMaterialPhysics(sIdx, surfUv, mUv, surfAspect, id, pixel) : vec4(0.0);
 
       if (hasArt && u_mode == 4 && u_surfaceCount > 1) {
         artSample = filterSharedEdge(artSample, maskUv, maskTex, id);
       }
 
+      if (u_emissiveOnly == 1) return screenHighlights(artSample, alpha, mUv, sIdx);
       if (u_artMeta[sIdx].w > 0.5) {
         vec3 litChecks = applySurfaceRealism(emptyBoard(surfUv, surfAspect), mUv, sIdx);
         baseResult = mix(master.rgb, litChecks, alpha);
@@ -573,46 +531,19 @@ vec3 evalPixel(vec2 mUv, vec2 center, vec2 pixel) {
     }
   }
 
-  // Multi-tier Separable Gaussian Optical Screen Emission Glow & Ambient Environmental Light Spill:
-  // Radiates smoothly OUTSIDE the screen mask across bezels, Dynamic Island, and surrounding tabletop/props
-  // with zero ghosting, zero grain, and hue-preserving photographic highlight rolloff.
-  if (u_hasBloom == 1 && u_emissiveBoost > 0.004 && u_debugView == 0) {
-    float e = clamp(u_emissiveBoost, 0.0, 1.0);
-    // Smooth perceptual gain: ultra-subtle studio kiss at default 14%, lush optical spill at 75-100%
-    float gain = e * (0.28 + 1.32 * e);
-    vec2 bloomUv = vec2(mUv.x, 1.0 - mUv.y);
-    vec3 tightGlow = texture(u_bloomTight, bloomUv).rgb;
-    vec3 midGlow = texture(u_bloomMid, bloomUv).rgb;
-    vec3 wideGlow = texture(u_bloomWide, bloomUv).rgb;
-
-    vec3 resLin = srgbToLinear(clamp(baseResult, 0.0, 1.0));
-    float outside = 1.0 - (u_sourceAlpha ? alpha : smoothstep(0.15, 0.92, alpha));
-
-    // Subtle internal lens halation lets bright OLED text/buttons gently bloom over dark UI bars
-    vec3 insideHalo = (tightGlow * 0.28 + midGlow * 0.16 + wideGlow * 0.08) * gain;
-
-    // Outside mask: direct optical camera lens veil over dark bezels/Dynamic Island
-    // + vivid albedo-modulated environmental light spill onto surrounding tabletop/wood/props!
-    vec3 lensHalo = (tightGlow * 1.35 + midGlow * 1.35 + wideGlow * 0.72) * gain;
-    vec3 surfaceBounce = mix(vec3(0.50), clamp(resLin * 1.70 + 0.20, vec3(0.24), vec3(1.50)), 0.65);
-    // Preserve vivid screen color saturation in wide environmental spill so colored screens tint the tabletop richly
-    float wideLuma = dot(wideGlow, vec3(0.2126, 0.7152, 0.0722));
-    vec3 richWide = max(vec3(0.0), mix(vec3(wideLuma), wideGlow, 1.24));
-    vec3 envSpill = (midGlow * 1.05 + richWide * 3.10) * surfaceBounce * gain;
-    vec3 outsideHalo = lensHalo + envSpill;
-
-    vec3 combined = resLin + mix(insideHalo, outsideHalo, outside);
-    float peak = max(combined.r, max(combined.g, combined.b));
-    if (peak > 0.76) {
-      float mapped = 0.76 + (peak - 0.76) / (1.0 + (peak - 0.76) * 0.85);
-      vec3 scaled = combined * (mapped / peak);
-      float desat = smoothstep(0.95, 2.2, peak) * 0.35;
-      combined = mix(scaled, vec3(mapped), desat);
-    }
-    return clamp(linearToSrgb(combined), 0.0, 1.0);
-  }
-
   return baseResult;
+}
+
+// Screen-blend one continuous layer over the resolved photo and artwork.
+// Only the emitter was masked. This layer crosses bezels and foreground objects.
+vec3 applyScreenGlow(vec3 base, vec2 mUv) {
+  vec2 uv = vec2(mUv.x, 1. - mUv.y);
+  vec3 scatter = texture(u_bloomTight, uv).rgb * .68
+               + texture(u_bloomMid, uv).rgb * .65
+               + texture(u_bloomWide, uv).rgb * .42;
+  float gain = u_emissiveBoost * (.78 + .70 * u_emissiveBoost);
+  vec3 glow = 1. - exp(-gain * scatter);
+  return base + (1. - base) * glow;
 }
 
 vec4 evalArtOnlyPixel(int sIdx, vec2 mUv) {
@@ -647,13 +578,13 @@ void main() {
     return;
   }
 
+  // One output pixel in photo coordinates, including crop, loupe and tile scale.
+  vec2 px = fwidth(baseUv);
   if (u_emissiveOnly == 1) {
-    outColor = vec4(evalEmissivePixel(baseUv), 1.0);
+    outColor = vec4(evalPixel(baseUv, baseUv, px), 1.0);
     return;
   }
 
-  // One output pixel in photo coordinates, including crop, loupe and tile scale.
-  vec2 px = fwidth(baseUv);
   if (u_artOnlySurface >= 0) {
     if (u_supersample > 0.5) {
       vec4 c0 = evalArtOnlyPixel(u_artOnlySurface, baseUv + px * vec2(-0.125, -0.375));
@@ -701,10 +632,7 @@ void main() {
         outColor = vec4(evalPixel(baseUv, baseUv, px), a);
       }
     }
-    return;
-  }
-
-  if (u_supersample > 0.5) {
+  } else if (u_supersample > 0.5) {
     vec3 c0 = evalPixel(baseUv + px * vec2(-0.125, -0.375), baseUv, px);
     vec3 c1 = evalPixel(baseUv + px * vec2( 0.375, -0.125), baseUv, px);
     vec3 c2 = evalPixel(baseUv + px * vec2( 0.125,  0.375), baseUv, px);
@@ -713,14 +641,11 @@ void main() {
   } else {
     outColor = vec4(evalPixel(baseUv, baseUv, px), 1.0);
   }
+  if (u_hasBloom == 1 && outColor.a > 0.) outColor.rgb = applyScreenGlow(outColor.rgb, baseUv);
 }
 `;
 
-/**
- * Nyquist-safe 13-tap Separable Gaussian Optical Bloom kernel (sigma = 2.6 texels).
- * Cascaded across tight, mid, and wide bloom tiers on tiny 1/4-res FBOs for silky-smooth,
- * ghost-free, grain-free photographic halation & tabletop light spill at 120fps.
- */
+// Separable Gaussian kernel shared by the three glow radii.
 const BLOOM_BLUR_FRAG_SRC = `#version 300 es
 precision highp float;
 
@@ -927,6 +852,8 @@ export class MockupGpuRenderer {
   private compositeTex: WebGLTexture | null = null;
   private compositeW = 0;
   private compositeH = 0;
+  private bloomSourceFbo: WebGLFramebuffer | null = null;
+  private bloomSourceTex: WebGLTexture | null = null;
   private bloomTightFbo: WebGLFramebuffer | null = null;
   private bloomTightTex: WebGLTexture | null = null;
   private bloomMidFbo: WebGLFramebuffer | null = null;
@@ -937,7 +864,6 @@ export class MockupGpuRenderer {
   private bloomPingTex: WebGLTexture | null = null;
   private bloomW = 0;
   private bloomH = 0;
-  private bloomIsFloat = false;
   private artTextures: Array<WebGLTexture|null>=Array(MAX_SURFACES).fill(null);
   private artTexMeta=Array.from({length:MAX_SURFACES},()=>({w:0,h:0,mipmapped:false}));
   private extraArt!:WebGLTexture;
@@ -959,13 +885,13 @@ export class MockupGpuRenderer {
     bloomWide: WebGLUniformLocation | null;
     art: Array<WebGLUniformLocation | null>;
     mode: WebGLUniformLocation | null;
+    boxBleed: WebGLUniformLocation | null;
     hasReflection: WebGLUniformLocation | null;
     hasUvField: WebGLUniformLocation | null;
     hasObjectMask: WebGLUniformLocation | null;
     sourceAlpha: WebGLUniformLocation | null;
     hasBloom: WebGLUniformLocation | null;
     emissiveOnly: WebGLUniformLocation | null;
-    hdrBloom: WebGLUniformLocation | null;
     transparentBg: WebGLUniformLocation | null;
     surfaceCount: WebGLUniformLocation | null;
     debugView: WebGLUniformLocation | null;
@@ -1090,13 +1016,13 @@ export class MockupGpuRenderer {
       bloomWide: gl.getUniformLocation(prog, 'u_bloomWide'),
       art: ART_UNITS.map((_,i) => gl.getUniformLocation(prog, `u_art${i}`)),
       mode: gl.getUniformLocation(prog, 'u_mode'),
+      boxBleed: gl.getUniformLocation(prog, 'u_boxBleed'),
       hasReflection: gl.getUniformLocation(prog, 'u_hasReflection'),
       hasUvField: gl.getUniformLocation(prog, 'u_hasUvField'),
       hasObjectMask: gl.getUniformLocation(prog, 'u_hasObjectMask'),
       sourceAlpha: gl.getUniformLocation(prog, 'u_sourceAlpha'),
       hasBloom: gl.getUniformLocation(prog, 'u_hasBloom'),
       emissiveOnly: gl.getUniformLocation(prog, 'u_emissiveOnly'),
-      hdrBloom: gl.getUniformLocation(prog, 'u_hdrBloom'),
       transparentBg: gl.getUniformLocation(prog, 'u_transparentBg'),
       surfaceCount: gl.getUniformLocation(prog, 'u_surfaceCount'),
       debugView: gl.getUniformLocation(prog, 'u_debugView'),
@@ -1685,11 +1611,8 @@ export class MockupGpuRenderer {
     return ok;
   }
 
-  /**
-   * Allocates 4 tiny aspect-matched master-space FBOs (max 320px) for 3-tier separable Gaussian
-   * optical bloom (tight bezel halation, mid lens halo, wide tabletop light spill).
-   * Uses RGBA16F when supported for zero-banding HDR glow, with automatic RGBA8 fallback.
-   */
+  // Threshold at twice the blur resolution so thin white strokes aren't
+  // averaged into midtones before they can contribute to the glow.
   private ensureBloomFbos(): boolean {
     const gl = this.gl;
     const maxDim = 320;
@@ -1698,6 +1621,7 @@ export class MockupGpuRenderer {
     const bh = Math.max(32, Math.round(this.photo.masterHeight * scale));
 
     if (
+      this.bloomSourceFbo &&
       this.bloomTightFbo &&
       this.bloomMidFbo &&
       this.bloomWideFbo &&
@@ -1711,7 +1635,8 @@ export class MockupGpuRenderer {
     const setupSlot = (
       existingFbo: WebGLFramebuffer | null,
       existingTex: WebGLTexture | null,
-      useFloat: boolean
+      useFloat: boolean,
+      size = 1
     ): { fbo: WebGLFramebuffer; tex: WebGLTexture; ok: boolean } | null => {
       const fbo = existingFbo || gl.createFramebuffer();
       const tex = existingTex || gl.createTexture();
@@ -1722,9 +1647,9 @@ export class MockupGpuRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       if (useFloat) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, bw, bh, 0, gl.RGBA, gl.HALF_FLOAT, null);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, bw * size, bh * size, 0, gl.RGBA, gl.HALF_FLOAT, null);
       } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bw, bh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bw * size, bh * size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -1733,12 +1658,15 @@ export class MockupGpuRenderer {
     };
 
     const tryFormat = (useFloat: boolean): boolean => {
+      const source = setupSlot(this.bloomSourceFbo, this.bloomSourceTex, false, 2);
       const sTight = setupSlot(this.bloomTightFbo, this.bloomTightTex, useFloat);
       const sMid = setupSlot(this.bloomMidFbo, this.bloomMidTex, useFloat);
       const sWide = setupSlot(this.bloomWideFbo, this.bloomWideTex, useFloat);
       const sPing = setupSlot(this.bloomPingFbo, this.bloomPingTex, useFloat);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      if (!sTight || !sMid || !sWide || !sPing) return false;
+      if (!source || !sTight || !sMid || !sWide || !sPing) return false;
+      this.bloomSourceFbo = source.fbo;
+      this.bloomSourceTex = source.tex;
       this.bloomTightFbo = sTight.fbo;
       this.bloomTightTex = sTight.tex;
       this.bloomMidFbo = sMid.fbo;
@@ -1747,24 +1675,13 @@ export class MockupGpuRenderer {
       this.bloomWideTex = sWide.tex;
       this.bloomPingFbo = sPing.fbo;
       this.bloomPingTex = sPing.tex;
-      return sTight.ok && sMid.ok && sWide.ok && sPing.ok;
+      return source.ok && sTight.ok && sMid.ok && sWide.ok && sPing.ok;
     };
 
-    let ok = false;
-    let isFloat = false;
-    if (this.hasColorBufferFloat) {
-      ok = tryFormat(true);
-      isFloat = ok;
-    }
-    if (!ok) {
-      ok = tryFormat(false);
-      isFloat = false;
-    }
-
+    const ok = (this.hasColorBufferFloat && tryFormat(true)) || tryFormat(false);
     if (ok) {
       this.bloomW = bw;
       this.bloomH = bh;
-      this.bloomIsFloat = isFloat;
     }
     return ok;
   }
@@ -1819,9 +1736,9 @@ export class MockupGpuRenderer {
 
     const emissiveBoost = Math.max(0, Math.min(1, scene.compositing.emissiveBoost ?? 0));
     const useBloom =
-      emissiveBoost > 0.004 &&
       (opts?.debugView ?? 0) === 0 &&
       (opts?.artOnlySurfaceIndex === undefined || opts.artOnlySurfaceIndex < 0) &&
+      hasScreenGlow(scene) &&
       this.ensureBloomFbos();
 
     gl.useProgram(this.program);
@@ -1866,6 +1783,7 @@ export class MockupGpuRenderer {
             : 3;
 
     gl.uniform1i(this.u.mode, modeInt);
+    gl.uniform1i(this.u.boxBleed, scene.geometryMode === 'multi_face_3d' && (scene.compositing.maskOffset ?? 0) > 0 ? 1 : 0);
     gl.uniform1i(this.u.hasReflection, this.photo.hasReflection ? 1 : 0);
     gl.uniform1i(this.u.hasUvField, this.photo.hasUvField ? 1 : 0);
     gl.uniform1i(this.u.hasObjectMask, this.photo.hasObjectMask ? 1 : 0);
@@ -1892,7 +1810,7 @@ export class MockupGpuRenderer {
                 : 5;
 
     gl.uniform1f(this.u.displacementStrength, c.displacementStrength);
-    gl.uniform1f(this.u.emissiveBoost, c.emissiveBoost);
+    gl.uniform1f(this.u.emissiveBoost, emissiveBoost);
     gl.uniform1f(this.u.contrast, c.artworkContrast);
     gl.uniform1f(this.u.saturation, c.artworkSaturation);
     gl.uniform1f(this.u.wrapOffsetU, c.wrapOffsetU);
@@ -1956,10 +1874,11 @@ export class MockupGpuRenderer {
     gl.uniform4fv(this.u.bbox, bboxData);
     gl.uniform4fv(this.u.artMeta, artMetaData);
 
-    // Pre-pass B: 3-tier Separable Gaussian Optical Emission Bloom in full master [0..1] space
-    // (guarantees zero tile seams on 4K/8K exports & zero discrete ghosting!)
+    // Diffuse in full photo coordinates so even off-tile highlights reach the current view.
     if (
       useBloom &&
+      this.bloomSourceFbo &&
+      this.bloomSourceTex &&
       this.bloomTightFbo &&
       this.bloomTightTex &&
       this.bloomMidFbo &&
@@ -1969,30 +1888,29 @@ export class MockupGpuRenderer {
       this.bloomPingFbo &&
       this.bloomPingTex
     ) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomTightFbo);
-      gl.viewport(0, 0, this.bloomW, this.bloomH);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomSourceFbo);
+      gl.viewport(0, 0, this.bloomW * 2, this.bloomH * 2);
       gl.uniform4f(this.u.viewRect, 0, 0, 1, 1);
       gl.uniform1f(this.u.supersample, 0.0);
       gl.uniform1i(this.u.emissiveOnly, 1);
       gl.uniform1i(this.u.hasBloom, 0);
-      gl.uniform1i(this.u.hdrBloom, this.bloomIsFloat ? 1 : 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-      // Cascade Nyquist-safe 13-tap Gaussian blurs: Tight (σ≈2.6) -> Mid (σ≈6.3) -> Wide (σ≈23.9)
+      gl.viewport(0, 0, this.bloomW, this.bloomH);
       const invW = 1 / this.bloomW;
       const invH = 1 / this.bloomH;
       gl.useProgram(this.bloomBlurProgram);
-      this.runBloomBlurPass(this.bloomTightTex, this.bloomPingFbo, 1.0 * invW, 0);
-      this.runBloomBlurPass(this.bloomPingTex, this.bloomTightFbo, 0, 1.0 * invH);
+      this.runBloomBlurPass(this.bloomSourceTex, this.bloomPingFbo, .65 * invW, 0);
+      this.runBloomBlurPass(this.bloomPingTex, this.bloomTightFbo, 0, .65 * invH);
 
-      this.runBloomBlurPass(this.bloomTightTex, this.bloomPingFbo, 2.2 * invW, 0);
-      this.runBloomBlurPass(this.bloomPingTex, this.bloomMidFbo, 0, 2.2 * invH);
+      this.runBloomBlurPass(this.bloomTightTex, this.bloomPingFbo, 1.8 * invW, 0);
+      this.runBloomBlurPass(this.bloomPingTex, this.bloomMidFbo, 0, 1.8 * invH);
 
       this.runBloomBlurPass(this.bloomMidTex, this.bloomPingFbo, 4.2 * invW, 0);
       this.runBloomBlurPass(this.bloomPingTex, this.bloomWideFbo, 0, 4.2 * invH);
 
-      this.runBloomBlurPass(this.bloomWideTex, this.bloomPingFbo, 9.0 * invW, 0);
-      this.runBloomBlurPass(this.bloomPingTex, this.bloomWideFbo, 0, 9.0 * invH);
+      this.runBloomBlurPass(this.bloomWideTex, this.bloomPingFbo, 6.5 * invW, 0);
+      this.runBloomBlurPass(this.bloomPingTex, this.bloomWideFbo, 0, 6.5 * invH);
 
       // Restore main program & bind finished bloom pyramid textures
       gl.useProgram(this.program);
@@ -2017,7 +1935,6 @@ export class MockupGpuRenderer {
     gl.uniform1f(this.u.supersample, opts?.supersample ? 1.0 : 0.0);
     gl.uniform1i(this.u.emissiveOnly, 0);
     gl.uniform1i(this.u.hasBloom, useBloom ? 1 : 0);
-    gl.uniform1i(this.u.hdrBloom, this.bloomIsFloat ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -2149,6 +2066,7 @@ export class MockupGpuRenderer {
     this.loadedLayers = undefined;
     [
       this.compositeTex,
+      this.bloomSourceTex,
       this.bloomTightTex,
       this.bloomMidTex,
       this.bloomWideTex,
@@ -2161,6 +2079,7 @@ export class MockupGpuRenderer {
     this.artTextures.filter(Boolean).forEach((t) => gl.deleteTexture(t!));
     [
       this.compositeFbo,
+      this.bloomSourceFbo,
       this.bloomTightFbo,
       this.bloomMidFbo,
       this.bloomWideFbo,

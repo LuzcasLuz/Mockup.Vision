@@ -230,7 +230,7 @@ export function buildPlacementSurface(
   };
 }
 
-/** The opacity byte always comes straight from the source map. RGB only
+/** The opacity byte comes from the validated coverage. RGB only
  * carries the artboard index, which can differ from the model's ID order. */
 export function packPlacementMask(labels: Uint8Array, alpha: Uint8Array, order?: Uint8Array) {
   const rgba = new Uint8Array(labels.length * 4);

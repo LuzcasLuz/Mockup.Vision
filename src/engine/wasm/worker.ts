@@ -39,6 +39,7 @@ interface WasmExports {
     numSurfaces: number,
     outMetaPtr: number
   ): void;
+  refine_surface_alpha?(ptr: number, len: number, width: number): void;
   guided_upsample_alpha(
     guideRgbaPtr: number,
     gw: number,
@@ -179,6 +180,24 @@ self.onmessage = async (event: MessageEvent) => {
       return;
     }
 
+    if (type === 'refineSurfaceAlpha') {
+      const { alpha, width } = payload as { alpha: Uint8Array; width: number };
+      // A stale cached module or a tight memory budget can still use the raw IDs.
+      const ptr = wasm.refine_surface_alpha && wasm.alloc(alpha.length);
+      if (ptr) {
+        try {
+          const plane = new Uint8Array(wasm.memory.buffer, ptr, alpha.length);
+          plane.set(alpha);
+          wasm.refine_surface_alpha!(ptr, alpha.length, width);
+          alpha.set(plane);
+        } finally {
+          wasm.dealloc(ptr, alpha.length);
+        }
+      }
+      self.postMessage({ id, ok: true, result: alpha }, [alpha.buffer]);
+      return;
+    }
+
     if (type === 'partitionPlacements') {
       const { rgba, patches, width, height } = payload;
       const labels = partitionPlacements(rgba, patches, width, height);
@@ -292,15 +311,13 @@ self.onmessage = async (event: MessageEvent) => {
     }
 
     if (type === 'decomposeIntrinsic') {
-      const { masterRgba, whiteRgba, blackRgba, maskAlpha, width, height } = payload as {
-        masterRgba?: Uint8Array;
+      const { whiteRgba, blackRgba, maskAlpha, width, height } = payload as {
         whiteRgba: Uint8Array;
         blackRgba?: Uint8Array;
         maskAlpha: Uint8Array;
         width: number;
         height: number;
       };
-      const masterPtr = masterRgba ? writeBytes(wasm, masterRgba) : 0;
       const whitePtr = writeBytes(wasm, whiteRgba);
       const blackPtr = blackRgba ? writeBytes(wasm, blackRgba) : 0;
       const maskPtr = writeBytes(wasm, maskAlpha);
@@ -309,8 +326,7 @@ self.onmessage = async (event: MessageEvent) => {
       const reflPtr = wasm.alloc(outBytes);
 
       wasm.decompose_intrinsic_layers(
-        masterPtr,
-        masterRgba ? 1 : 0,
+        0, 0, // Disable the optional photo texture pass in the WASM ABI.
         whitePtr,
         blackPtr,
         blackRgba ? 1 : 0,
@@ -324,7 +340,6 @@ self.onmessage = async (event: MessageEvent) => {
       const shading = new Uint8Array(wasm.memory.buffer, shadingPtr, outBytes).slice();
       const reflection = new Uint8Array(wasm.memory.buffer, reflPtr, outBytes).slice();
 
-      if (masterRgba && masterPtr) wasm.dealloc(masterPtr, masterRgba.byteLength);
       wasm.dealloc(whitePtr, whiteRgba.byteLength);
       if (blackRgba && blackPtr) wasm.dealloc(blackPtr, blackRgba.byteLength);
       wasm.dealloc(maskPtr, maskAlpha.byteLength);

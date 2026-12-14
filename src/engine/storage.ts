@@ -1,4 +1,7 @@
+import { calibrateBox } from './three/boxGeometry';
 import { cleanSession } from './privacy';
+import { restoreBlankTemplate } from './gemini/template';
+import { validatedSavedCutout } from './gemini/perception';
 /**
  * Local-only persistence:
  * - Gemini API key lives strictly in localStorage (never leaves the user's browser except directly to Google API).
@@ -100,6 +103,21 @@ export async function loadCachedProject(): Promise<Blob | MockupProject | null> 
       req.onerror = () => reject(req.error);
     });
     db.close();
+    if (result && !(result instanceof Blob)) {
+      for (const scene of result.scenes) {
+        const { layers } = scene;
+        if (scene.geometryMode === 'multi_face_3d') {
+          scene.surfaces = calibrateBox(scene.surfaces, scene.masterWidth, scene.masterHeight);
+        }
+        layers.objectMaskBlob = await validatedSavedCutout(layers.maskBlob, layers.objectMaskBlob, layers.perception);
+        if (!layers.objectMaskBlob) {
+          delete layers.objectMaskUrl;
+          delete layers.objectBbox;
+          scene.transparentBg = false;
+        }
+        layers.masterBlob = await restoreBlankTemplate(layers.masterBlob, layers.maskBlob, layers.perception, layers.objectMaskBlob);
+      }
+    }
     return result;
   } catch {
     return null;

@@ -22,7 +22,9 @@ private/
 .idea/
 .vscode/
 *.mckp
+!public/examples/*.mckp
 *.mckup
+*.mockup
 *.mckp.png
 *.mckup.png
 *.mockup.png

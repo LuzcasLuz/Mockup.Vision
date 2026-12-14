@@ -172,6 +172,7 @@ export function useMockupArtwork(
       e.currentTarget.style.cursor = pickArtwork(e) ? 'grab' : '';
     },
     pickFace,
+    toFrame: view.toFrame,
     placementIndex,
     pickPlacement: (e: PointEvent) => {
       const hit = pickFace(e);

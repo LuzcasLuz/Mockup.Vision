@@ -21,7 +21,18 @@ npm run build
 cargo test --locked --manifest-path crates/mockup-core/Cargo.toml
 ```
 
-For Rust changes, install the `wasm32-unknown-unknown` target, run `npm run build:wasm` and include the rebuilt module. Binaryen is optional. The example generator is a maintainer utility that needs local input photos, FFmpeg and macOS. The app and tests use the prepared examples in `public/examples`.
+For Rust changes, install the `wasm32-unknown-unknown` target, run `npm run build:wasm` and include the rebuilt module. Binaryen is optional.
+
+## Preparing examples
+
+The app and tests use the prepared projects in `public/examples`. To refresh them, use the original single-photo exports named after the entries in `src/examples.ts`. Keep the originals outside the public directory.
+
+```sh
+npm install --no-save --package-lock=false sharp@0.35.6 fflate@0.8.4
+node scripts/build-example-mockups.mjs /path/to/originals
+```
+
+Append an example ID such as `box` to the build command to refresh just that project. Review the generated `.mckp` and `.webp` pairs in `output/examples` before copying them to `public/examples` and updating the release checksums.
 
 ## Privacy and licensing
 

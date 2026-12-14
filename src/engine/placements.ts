@@ -8,6 +8,8 @@ export const GRID = 65;
 export const placementIndex = (green: number) => Math.round(green / LABEL_STEP) - 1;
 export const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
+export const boardAspect = (value: number) => clamp(value || 1, .1, 10);
+
 export function projectPoint(m: number[], x: number, y: number): Point2D {
   const w = m[6] * x + m[7] * y + m[8];
   return { x: (m[0] * x + m[1] * y + m[2]) / w, y: (m[3] * x + m[4] * y + m[5]) / w };
@@ -53,12 +55,29 @@ export function warpUv(p: ArtworkPlacement, settings: CompositingSettings, u: nu
   };
 }
 
+// At a cylinder's silhouette several mesh columns can have the same U.
+// When the local derivative vanishes, bracket the target from both sides.
+// Outside the grid the shader clamps only the displacement, so the remaining
+// distance is linear, including for designs that extend past the label.
+function invertAxis(sample: (t: number) => number, target: number, scale = 1) {
+  const start = sample(0), end = sample(1);
+  if (target < start) return (target - start) * scale;
+  if (target > end) return 1 + (target - end) * scale;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 18; i++) {
+    const mid = (lo + hi) / 2;
+    if (sample(mid) < target) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
 /** Local inverse for editing and Smart Object envelopes. Retain the best point at a fold. */
 export function unwarpUv(p: ArtworkPlacement, settings: CompositingSettings, u: number, v: number) {
   if (!p.mesh) return { x: u, y: v };
   let x =
       p.shape === 'cylinder'
-        ? 0.5 + (u - 0.5 - settings.wrapOffsetU) * settings.wrapSpan
+        ? 0.5 + (u - 0.5 - settings.wrapOffsetU) * Math.max(0.25, settings.wrapSpan)
         : p.interval
           ? (u - p.interval[0]) / (p.interval[1] - p.interval[0])
           : u,
@@ -86,6 +105,17 @@ export function unwarpUv(p: ArtworkPlacement, settings: CompositingSettings, u: 
     if (Math.abs(det) < 1e-10) break;
     x += clamp((step * (d * du - b * dv)) / det, -0.25, 0.25);
     y += clamp((step * (a * dv - c * du)) / det, -0.25, 0.25);
+  }
+  if (p.shape === 'cylinder' && error > 1e-10) {
+    y = best.y;
+    for (let i = 0; i < 4; i++) {
+      x = invertAxis(t => warpUv(p, settings, t, y).x, u, Math.max(0.25, settings.wrapSpan));
+      y = invertAxis(t => warpUv(p, settings, x, t).y, v);
+      const q = warpUv(p, settings, x, y);
+      const residual = (q.x - u) ** 2 + (q.y - v) ** 2;
+      if (residual < error) { best = { x, y }; error = residual; }
+      if (error < 1e-10) break;
+    }
   }
   return best;
 }

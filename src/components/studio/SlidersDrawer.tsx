@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { MASK_OFFSET_STEP, MAX_MASK_OFFSET } from '../../engine/maskOffset';
+import { DEFAULT_MASK_OFFSET, MASK_OFFSET_STEP, MAX_MASK_OFFSET } from '../../engine/maskOffset';
 import { DEFAULT_FILM_STRENGTH, MAX_FILM_STRENGTH } from '../../engine/gpu/FilmSimulation';
 import { VerticalTactileSlider, type SliderColumnSpec } from '../ui/TactileSlider';
 import { ResponsivePanel } from '../ui/ResponsivePanel';
@@ -360,7 +360,7 @@ export const SlidersDrawer: React.FC = () => {
     { ...scene, material, compositing: { ...scene.compositing, ...active.finish } }, updateCompositing
   ).filter((column) => column.key !== 'dof' || !scene.layers.perception || scene.layers.depthBlob);
   const placements = active.placements;
-  const defaults = { ...getMaterialDefaults(material), maskOffset: 0, filmStrength: DEFAULT_FILM_STRENGTH };
+  const defaults = { ...getMaterialDefaults(material), maskOffset: DEFAULT_MASK_OFFSET, filmStrength: DEFAULT_FILM_STRENGTH };
   // Keep the edge adjustment on the first page for every material.
   columns.unshift({
     key: 'maskOffset', label: 'Mask\nOffset',

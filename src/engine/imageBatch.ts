@@ -13,19 +13,21 @@ export interface BatchIssue {
 /** Each image reports its own milestones. A retry must not roll the batch back. */
 export function createBatchProgress(total: number, resolution: TargetResolution) {
   const percentages = Array<number>(total).fill(0);
-  const labels = Array<string>(total).fill('Preparing\nyour images');
+  const stages = Array<ProgressInfo | undefined>(total);
   let skipped = 0;
   return (index: number, info?: ProgressInfo): ProgressInfo => {
-    if (info) labels[index] = info.label;
+    if (info) stages[index] = info;
     else skipped++;
     percentages[index] = Math.max(percentages[index], info?.percent ?? 100);
     const sum = percentages.reduce((a, b) => a + b, 0);
     const ready = percentages.filter(p => p === 100).length - skipped;
     // Follow the least advanced image instead of flashing each arriving label.
     const lowest = Math.min(...percentages);
+    const stage = stages[percentages.indexOf(lowest)];
     return {
       percent: Math.max(1, Math.min(99, Math.floor(sum / total))),
-      label: lowest === 100 ? 'Ready' : labels[percentages.indexOf(lowest)],
+      label: lowest === 100 ? 'Ready' : stage?.label ?? 'Preparing\nyour images',
+      subject: lowest === 100 ? undefined : stage?.subject,
       detail: `${ready} of ${total} ready${skipped ? ` · ${skipped} skipped` : ''} · ${resolution}`,
     };
   };

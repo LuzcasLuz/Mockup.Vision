@@ -50,7 +50,7 @@ export const designTokens = {
     wordmark: { left: 28, top: 36 }, brand: { left: 48, top: 56 },
     controls: { inset: 24, popover: 80 },
     galleryColumn: 'clamp(132px, 16vw, 232px)',
-    homeTop: 'clamp(100px, 26vh, 240px)',
+    homeTop: 'clamp(100px, 31vh, 360px)',
     mobileGutter: 'clamp(var(--ui-space-4), 5.2vw, var(--ui-space-6))',
     mobileToolbarTop: 'calc(var(--ui-space-4) + env(safe-area-inset-top, 0px))',
     mobileToolbarBottom: 'var(--ui-space-4)',

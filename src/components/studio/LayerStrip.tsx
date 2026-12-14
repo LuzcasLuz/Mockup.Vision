@@ -2,22 +2,31 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { motion, useReducedMotion } from 'motion/react';
 import { designTokens } from '../../design/tokens';
 import { getActiveSceneViewRect } from '../../engine/cutoutUtils';
+import { blobToRgba } from '../../engine/imageUtils';
 import type { MockupGpuRenderer } from '../../engine/gpu/MockupRenderer';
-import type { InspectLayer } from '../../engine/layers';
+import { layerPixels, type InspectLayer } from '../../engine/layers';
 import type { MapKey, MockupScene } from '../../types/mockup';
 import { Icon } from '../Icons';
 import { MATCH_CUT_IN, MATCH_CUT_OUT } from '../motionConfig';
 import { PillButton } from '../ui/Controls';
 
 export type MapJob = {
-  key: MapKey | 'savedIds';
+  key: MapKey | 'savedIds' | 'lighting';
   sceneId: string;
   started: number;
   applying: boolean;
 };
 
+type Pixels = ReturnType<typeof layerPixels>;
+const checked = new WeakMap<Blob, Pixels>();
+
+function empty(layer: InspectLayer, pixels?: Pixels) {
+  return pixels === 'transparent' || (layer.neutral && pixels === layer.neutral);
+}
+
 export function hasLayerPreview(layer: InspectLayer, view: number) {
-  return view === 0 || view === 4 || !!layer.blob;
+  if (view === 0 || view === 4) return true;
+  return !!layer.blob?.size && !empty(layer, checked.get(layer.blob));
 }
 
 interface StripProps {
@@ -36,15 +45,32 @@ export function LayerStrip({ scene, entries, view, onChange, canvas, renderer, r
   const strip = useRef<HTMLDivElement>(null);
   const scrubbing = useRef(false);
   const reduced = useReducedMotion();
+  const [, refresh] = useState(0);
   // The index is the renderer's view number, even when a legacy project has fewer maps.
   const choices = entries.map((entry, index) => ({ ...entry, index }))
-    .filter(entry => hasLayerPreview(entry, entry.index) || (entry.key && scene.layers.perception));
+    .filter(entry => hasLayerPreview(entry, entry.index));
 
   useEffect(() => {
     const root = strip.current!;
     const destinations = new Map(Array.from(root.querySelectorAll('canvas'), el => [Number(el.dataset.view), el]));
     const viewRect = getActiveSceneViewRect(scene);
     let cancelled = false;
+    // Only recheck apparently blank thumbnails. The original may contain
+    // fine details lost in the resize or entirely outside the current crop.
+    let checks = Promise.resolve();
+    function verify(index: number, ctx: CanvasRenderingContext2D) {
+      const entry = entries[index], blob = entry.blob;
+      if (!blob || checked.has(blob) || index === 5) return;
+      const pixels = layerPixels(ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height).data);
+      if (!empty(entry, pixels)) return;
+      checks = checks.then(async () => {
+        if (cancelled) return;
+        const result = checked.get(blob) ?? layerPixels((await blobToRgba(blob)).rgba);
+        if (cancelled) return;
+        checked.set(blob, result);
+        if (empty(entry, result)) refresh(n => n + 1);
+      }).catch(() => { /* Keep a preview if the full image could not be verified. */ });
+    }
     function draw(index: number, source: HTMLCanvasElement | ImageBitmap, crop: boolean) {
       const dest = destinations.get(index);
       const ctx = dest?.getContext('2d');
@@ -55,6 +81,7 @@ export function LayerStrip({ scene, entries, view, onChange, canvas, renderer, r
       dest.height = Math.max(1, Math.round(128 * Math.min(1, 1 / ratio)));
       ctx.drawImage(source, source.width * x, source.height * y, source.width * w, source.height * h,
         0, 0, dest.width, dest.height);
+      verify(index, ctx);
     }
     // Use the already uploaded textures for the composite, mask, grid and lighting.
     // Restore the selected frame synchronously, before the browser can paint.
@@ -92,7 +119,10 @@ export function LayerStrip({ scene, entries, view, onChange, canvas, renderer, r
   useLayoutEffect(() => {
     const root = strip.current!;
     const selected = root.querySelector<HTMLButtonElement>('[aria-selected=true]');
-    if (!selected) return;
+    if (!selected) {
+      onChange(0);
+      return;
+    }
     const reveal = () => {
       if (!root.clientWidth || root.scrollWidth <= root.clientWidth) return;
       const left = selected.offsetLeft - root.scrollLeft;
@@ -106,7 +136,7 @@ export function LayerStrip({ scene, entries, view, onChange, canvas, renderer, r
     const observer = new ResizeObserver(reveal);
     observer.observe(root);
     return () => observer.disconnect();
-  }, [view, reduced]);
+  }, [view, reduced, choices.length, entries, onChange]);
 
   useEffect(() => {
     const root = strip.current!;
@@ -157,9 +187,7 @@ export function LayerStrip({ scene, entries, view, onChange, canvas, renderer, r
             data-source-start={!!entry.key && !choices[position - 1]?.key || undefined}
             onClick={() => onChange(entry.index)}>
             <span className="layer-thumb">
-              {hasLayerPreview(entry, entry.index)
-                ? <canvas data-view={entry.index} aria-hidden="true" />
-                : <span aria-hidden="true">{entry.error ? '!' : '+'}</span>}
+              <canvas data-view={entry.index} aria-hidden="true" />
               {busy && <span className="layer-thumb-busy"><Icon name="loading" size="inline" /></span>}
             </span>
           </button>

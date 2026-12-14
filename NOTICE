@@ -7,7 +7,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 This notice covers the original application source and documentation.
 The original source for the WebAssembly module is in crates/mockup-core.
 Third-party code, fonts and notices retain their own licenses.
-The four demonstration projects and their thumbnails in public/examples
+The seven demonstration projects and their thumbnails in public/examples
 may be redistributed as examples, including with copies of this app.
 This permission does not grant a separate stock photography license.
 No rights to third-party trademarks or user content are granted here.

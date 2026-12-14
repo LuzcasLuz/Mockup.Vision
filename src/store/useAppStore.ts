@@ -23,6 +23,7 @@ import {
   type ProgressInfo,
   type ProgressFrame,
   type SurfaceTransform,
+  TARGET_RESOLUTIONS,
   type TargetResolution,
   type VariationTile,
 } from '../types/mockup';
@@ -412,7 +413,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
     set({
       aspectRatio: session.aspectRatio,
-      targetResolution: session.targetResolution,
+      targetResolution: TARGET_RESOLUTIONS.find(size => size === session.targetResolution) ?? '4K',
       variations: hydrated,
       selectedVariationIds: session.selectedVariationIds ?? (session.selectedVariationId != null ? [session.selectedVariationId] : []),
       ...visit(get(), 'select_variation'),

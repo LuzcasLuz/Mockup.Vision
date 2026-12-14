@@ -199,6 +199,11 @@ class WasmEngineClient {
     return { surfaces: parsed, labelMap: res.labelMap };
   }
 
+  /** Transfer the temporary coverage plane. Surface IDs stay on the caller's side. */
+  refineSurfaceAlpha(alpha: Uint8Array<ArrayBuffer>, width: number) {
+    return this.call<Uint8Array<ArrayBuffer>>('refineSurfaceAlpha', { alpha, width }, [alpha.buffer]);
+  }
+
   async guidedUpsampleAlpha(
     guideRgba: Uint8Array,
     gw: number,
@@ -224,19 +229,16 @@ class WasmEngineClient {
     blackRgba: Uint8Array | undefined,
     maskAlpha: Uint8Array,
     width: number,
-    height: number,
-    masterRgba?: Uint8Array
+    height: number
   ): Promise<{ shading: Uint8Array; reflection: Uint8Array }> {
-    const mstrCopy = masterRgba ? masterRgba.slice() : undefined;
     const wCopy = whiteRgba.slice();
     const bCopy = blackRgba ? blackRgba.slice() : undefined;
     const mCopy = maskAlpha.slice();
     const transfer: Transferable[] = [wCopy.buffer, mCopy.buffer];
-    if (mstrCopy) transfer.push(mstrCopy.buffer);
     if (bCopy) transfer.push(bCopy.buffer);
     return this.call<{ shading: Uint8Array; reflection: Uint8Array }>(
       'decomposeIntrinsic',
-      { masterRgba: mstrCopy, whiteRgba: wCopy, blackRgba: bCopy, maskAlpha: mCopy, width, height },
+      { whiteRgba: wCopy, blackRgba: bCopy, maskAlpha: mCopy, width, height },
       transfer
     );
   }

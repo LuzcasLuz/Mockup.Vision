@@ -1,11 +1,15 @@
+import { calibrateBox } from './three/boxGeometry';
 import { projectField, readProjectJson } from './privacy';
 import { maskOffsetPx } from './maskOffset';
-import { MAP_KEYS, type Perception } from '../types/mockup';
+import { MAP_KEYS, TARGET_RESOLUTIONS, type Perception } from '../types/mockup';
 import { normalizeAnalysis } from './gemini/placementMasks';
+import { restoreBlankTemplate } from './gemini/template';
+import { validatedSavedCutout } from './gemini/perception';
 import { GRID, MAX_PLACEMENTS } from './placements';
 import { MOCKUP_FILE_EXTENSION, safeFileName } from './fileName';
 import { checkProjectSize, recoveryParts } from './projectLimits';
 import { releaseSceneUrls } from './project';
+import { mapKind, prepareImage } from './projectImages';
 import { wasmEngine } from './wasm/client';
 import { blobToImageBitmap, encodeBitmap, imagePixels, createThumbnailBlob, loadImageDimensions, loadVideoMetadata } from './imageUtils';
 import { createFittedCanvasElement } from './gpu/SurfaceCompositor';
@@ -96,9 +100,41 @@ interface MockupSceneFileV1 {
 interface ArchiveOptions {
   name?: string;
   includeArtwork: boolean;
+  /** Borrowed from the editor. Never close or transfer these bitmaps. */
+  staticBitmapsByElementId?: ReadonlyMap<string, ImageBitmap>;
   /** PNG preview prepended to the ZIP for Finder. */
   previewPngBlob?: Blob;
   onProgress?: (percent: number) => void;
+}
+
+async function artworkPixels(element: CanvasElement, options: ArchiveOptions) {
+  const { media, id } = element;
+  const prepared = await prepareImage(media.blob, 'artwork');
+  if (prepared) return prepared.blob;
+  const bitmap = options.staticBitmapsByElementId?.get(id);
+  // The original file can change on disk after the editor has decoded it.
+  // Keep the source resolution for images larger than the editor's bitmap limit.
+  if (bitmap?.width && bitmap.height && bitmap.width === media.width && bitmap.height === media.height) {
+    return encodeBitmap(bitmap);
+  }
+  return imagePixels(media.blob);
+}
+
+async function projectPhoto(source: Blob) {
+  const prepared = await prepareImage(source, 'master');
+  if (prepared?.thumbnail && prepared.preview) {
+    return { blob: prepared.blob, thumbnail: prepared.thumbnail, preview: prepared.preview };
+  }
+  // Older browsers still sanitize the source and preserve all its pixels.
+  const bitmap = await blobToImageBitmap(source);
+  try {
+    const blob = await encodeBitmap(bitmap);
+    const thumbnail = await encodeBitmap(bitmap, 384, { type: 'image/webp', quality: .88 });
+    const preview = await encodeBitmap(bitmap, 512, { type: 'image/png' }, 16);
+    return { blob, thumbnail, preview };
+  } finally {
+    bitmap.close();
+  }
 }
 
 export async function exportMockupArchive(scene: MockupScene, options: ArchiveOptions) {
@@ -113,25 +149,26 @@ async function packScene(scene: MockupScene, options: ArchiveOptions, artwork: W
   const entries: Array<{ name: string; data: Uint8Array }> = [];
   const toBytes = async (b: Blob) => new Uint8Array(await b.arrayBuffer());
 
-  // Decode once for all three outputs. Re-encoding the master also strips appended legacy data.
-  const bitmap = await blobToImageBitmap(scene.layers.masterBlob);
   options.onProgress?.(8);
-  const [master, thumbBlob, preview] = await Promise.all([
-    encodeBitmap(bitmap),
-    encodeBitmap(bitmap, 512, { type: 'image/webp', quality: 0.88 }),
-    options.previewPngBlob ?? encodeBitmap(bitmap, 1024, { type: 'image/png' }, 16),
-  ]).finally(() => bitmap.close());
-  options.onProgress?.(40);
+  const photo = await projectPhoto(scene.layers.masterBlob);
+  const master = photo.blob;
+  const preview = options.previewPngBlob ?? photo.preview;
+  const thumbBlob = options.previewPngBlob ? await createThumbnailBlob(preview, 384) : photo.thumbnail;
+  options.onProgress?.(23);
+  const lighting = async (source: Blob) => (await prepareImage(source, 'lighting'))?.blob ?? source;
+  const whitePlate = await lighting(scene.layers.whitePlateBlob);
+  const reflection = scene.layers.reflectionBlob && await lighting(scene.layers.reflectionBlob);
+  options.onProgress?.(32);
   entries.push({ name: 'thumbnail.webp', data: await toBytes(thumbBlob) });
 
   entries.push({ name: 'layers/master.bin', data: await toBytes(master) });
-  entries.push({ name: 'layers/white_plate.bin', data: await toBytes(scene.layers.whitePlateBlob) });
+  entries.push({ name: 'layers/white_plate.bin', data: await toBytes(whitePlate) });
   entries.push({ name: 'layers/mask.png', data: await toBytes(scene.layers.maskBlob) });
 
-  if (scene.layers.reflectionBlob) {
+  if (reflection) {
     entries.push({
       name: 'layers/reflection.bin',
-      data: await toBytes(scene.layers.reflectionBlob),
+      data: await toBytes(reflection),
     });
   }
   if (scene.layers.objectMaskBlob) {
@@ -140,17 +177,24 @@ async function packScene(scene: MockupScene, options: ArchiveOptions, artwork: W
       data: await toBytes(scene.layers.objectMaskBlob),
     });
   }
-  const perception=scene.layers.perception;
+  const perception = scene.layers.perception;
+  let normalsMime = scene.layers.normalsBlob?.type;
   if(scene.layers.occlusionBlob) entries.push({name:'layers/occlusion.png',data:await toBytes(scene.layers.occlusionBlob)});
-  for(const k of MAP_KEYS) {
-    const blob=perception?.maps[k];
-    if(blob) entries.push({name:'perception/'+k+'.png',data:await toBytes(blob)});
+  for (const [index, key] of MAP_KEYS.entries()) {
+    const source = perception?.maps[key];
+    if (!source) continue;
+    const blob = (await prepareImage(source, mapKind(key)))?.blob ?? source;
+    if (key === 'normals') normalsMime = blob.type;
+    const extension = blob.type === 'image/webp' ? 'webp' : 'png';
+    entries.push({ name: `perception/${key}.${extension}`, data: await toBytes(blob) });
+    options.onProgress?.(32 + 24 * (index + 1) / MAP_KEYS.length);
   }
   if (scene.layers.normalsBlob && !perception?.maps.normals) {
     entries.push({ name: 'layers/normals.png', data: await toBytes(scene.layers.normalsBlob) });
   }
-  if (scene.layers.depthBlob) {
-    entries.push({ name: 'layers/depth.png', data: await toBytes(scene.layers.depthBlob) });
+  const depth = scene.layers.depthBlob && ((await prepareImage(scene.layers.depthBlob, 'data'))?.blob ?? scene.layers.depthBlob);
+  if (depth) {
+    entries.push({ name: depth.type === 'image/webp' ? 'layers/depth.webp' : 'layers/depth.png', data: await toBytes(depth) });
   }
   if (scene.layers.uvField) {
     const f32 = scene.layers.uvField.data;
@@ -163,6 +207,7 @@ async function packScene(scene: MockupScene, options: ArchiveOptions, artwork: W
   options.onProgress?.(60);
   const elementCount = scene.surfaces.reduce((n, surface) => n + surface.elements.length, 0);
   let packed = 0;
+  const filenames = new Map<Blob, string>();
   const serializedSurfaces: MockupSceneFileV1['surfaces'] = [];
   for (const surf of scene.surfaces) {
     const { media: _m, elements, ...rest } = surf;
@@ -170,14 +215,20 @@ async function packScene(scene: MockupScene, options: ArchiveOptions, artwork: W
       const elementsMeta: SerializedElement[] = [];
       for (let i = 0; i < elements.length; i++) {
         const el = elements[i];
-        const fileName = `artwork/surface_${surf.label}_el_${i}.bin`;
         const source = el.media.blob;
         let media = source;
         if (el.media.kind === 'image') {
-          media = artwork.get(source) ?? await imagePixels(source);
+          media = artwork.get(source) ?? await artworkPixels(el, options).catch(() => {
+            throw new Error(`Could not save artwork ${i + 1} on face ${surf.label}. Reimport that image and try again.`);
+          });
           artwork.set(source, media);
         }
-        entries.push({ name: fileName, data: await toBytes(media) });
+        let fileName = filenames.get(media);
+        if (!fileName) {
+          fileName = `artwork/surface_${serializedSurfaces.length}_el_${i}.bin`;
+          filenames.set(media, fileName);
+          entries.push({ name: fileName, data: await toBytes(media) });
+        }
         packed++;
         options.onProgress?.(60 + 25 * packed / elementCount);
         elementsMeta.push({
@@ -217,17 +268,17 @@ async function packScene(scene: MockupScene, options: ArchiveOptions, artwork: W
     objectBbox: scene.layers.objectBbox,
     layersMime: {
       master: master.type,
-      whitePlate: scene.layers.whitePlateBlob.type || 'image/webp',
-      reflection: scene.layers.reflectionBlob?.type,
+      whitePlate: whitePlate.type || 'image/webp',
+      reflection: reflection?.type,
       mask: scene.layers.maskBlob.type || 'image/png',
       objectMask: scene.layers.objectMaskBlob?.type,
-      normals: scene.layers.normalsBlob?.type,
-      depth: scene.layers.depthBlob?.type,
+      normals: normalsMime,
+      depth: depth?.type,
     },
   };
 
   const sceneFile: MockupSceneFileV1 = {
-    perception:perception && {version:1,maskSource:perception.maskSource,analysis:perception.analysis,errors:perception.errors},
+    perception:perception && {version:1,resolution:perception.resolution,template:perception.template,maskSource:perception.maskSource,analysis:perception.analysis,errors:perception.errors},
     compositing: scene.compositing,
     crop: { ...scene.crop, active: false },
     transparentBg: Boolean(scene.transparentBg),
@@ -235,45 +286,27 @@ async function packScene(scene: MockupScene, options: ArchiveOptions, artwork: W
   };
 
   entries.unshift(
-    { name: 'manifest.json', data: enc.encode(JSON.stringify(manifest, projectField, 2)) },
-    { name: 'scene.json', data: enc.encode(JSON.stringify(sceneFile, projectField, 2)) }
+    { name: 'manifest.json', data: enc.encode(JSON.stringify(manifest, projectField)) },
+    { name: 'scene.json', data: enc.encode(JSON.stringify(sceneFile, projectField)) }
   );
 
   options.onProgress?.(86);
   const zipBytes = await wasmEngine.encodeMockupZip(entries);
   const blob = new Blob([preview, zipBytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
   options.onProgress?.(100);
-  return { blob, filename: `${safeName}.mockup`, preview, thumbBlob };
+  return { blob, filename: safeName + MOCKUP_FILE_EXTENSION, preview, thumbBlob };
 }
 
-/**
- * Fast (<1ms) detector checking whether ANY file (`.mckp`, `.mckp.png`, `.mockup`, or renamed `.png`)
- * contains an embedded Mockup Vision ZIP archive tail (`PK\x05\x06`).
- */
-export async function isMockupArchiveFile(file: File): Promise<boolean> {
-  if (MOCKUP_FILE_EXTENSION.test(file.name)) return true;
-  if (file.size < 64) return false;
-  // Quick scan of trailing 64KB for ZIP EOCD signature `50 4B 05 06`
-  const tailSize = Math.min(file.size, 65557);
-  const tailBuf = await file.slice(file.size - tailSize).arrayBuffer();
-  const bytes = new Uint8Array(tailBuf);
-  for (let i = bytes.length - 22; i >= 0; i--) {
-    if (
-      bytes[i] === 0x50 &&
-      bytes[i + 1] === 0x4b &&
-      bytes[i + 2] === 0x05 &&
-      bytes[i + 3] === 0x06
-    ) {
-      try {
-        const { thumbnailUrl } = await peekMockupArchive(file);
-        URL.revokeObjectURL(thumbnailUrl);
-        return true;
-      } catch {
-        return false;
-      }
-    }
+export function isMockupArchiveFile(file: File): boolean {
+  return file.name.toLowerCase().endsWith(MOCKUP_FILE_EXTENSION);
+}
+
+async function archiveBytes(file: Blob) {
+  // Examples, cached sessions and embedded scenes arrive as unnamed blobs.
+  if (file instanceof File && !isMockupArchiveFile(file)) {
+    throw new Error(`Choose a ${MOCKUP_FILE_EXTENSION} project.`);
   }
-  return false;
+  return new Uint8Array(await file.arrayBuffer());
 }
 
 export async function peekMockupArchive(
@@ -285,7 +318,7 @@ export async function peekMockupArchive(
   masterSize: [number, number];
   imageCount: number;
 }> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const bytes = await archiveBytes(file);
   const files = await wasmEngine.parseMockupZip(bytes, ['manifest.json', 'thumbnail.webp', 'project.json', 'layers/master.bin']);
   const dec = new TextDecoder();
 
@@ -310,7 +343,7 @@ export async function peekMockupArchive(
 }
 
 export async function importMockupArchive(file: Blob): Promise<MockupScene> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const bytes = await archiveBytes(file);
   return readScene(await wasmEngine.parseMockupZip(bytes));
 }
 
@@ -333,7 +366,7 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
   const toBlob = (arr: Uint8Array, type: string) =>
     new Blob([arr.buffer as ArrayBuffer], { type });
 
-  const masterBlob = toBlob(masterBytes, manifest.layersMime.master);
+  const photo = toBlob(masterBytes, manifest.layersMime.master);
   const whitePlateBlob = toBlob(whiteBytes, manifest.layersMime.whitePlate);
   const maskBlob = toBlob(maskBytes, manifest.layersMime.mask);
 
@@ -343,7 +376,7 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
     : undefined;
 
   const objMaskBytes = files.get('layers/object_mask.png');
-  const objectMaskBlob = objMaskBytes
+  const savedObjectMask = objMaskBytes
     ? toBlob(objMaskBytes, manifest.layersMime.objectMask || 'image/png')
     : undefined;
 
@@ -351,19 +384,31 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
   const occlusion=files.get('layers/occlusion.png');
   const perception:Perception|undefined=raw?.version===1?{
     version:1,maskSource:raw.maskSource==='mask'||raw.maskSource==='regions'?raw.maskSource:undefined,
+    resolution:TARGET_RESOLUTIONS.find(size=>size===raw.resolution),
+    template:raw.template==='white'||raw.template==='neutral'?raw.template:undefined,
     analysis:normalizeAnalysis(raw.analysis),maps:{},errors:{},
   }:undefined;
-  if(perception) for(const k of MAP_KEYS){
-    const bytes=files.get('perception/'+k+'.png');
-    if(bytes) perception.maps[k]=toBlob(bytes,'image/png');
-    if(typeof raw?.errors?.[k]==='string') perception.errors[k]=raw.errors[k]!.slice(0,160);
+  // Older archives used PNG throughout. Current saves can mix PNG and WebP.
+  const readMap = (key: string) => {
+    const png = files.get(`perception/${key}.png`);
+    if (png) return toBlob(png, 'image/png');
+    const webp = files.get(`perception/${key}.webp`);
+    return webp ? toBlob(webp, 'image/webp') : undefined;
+  };
+  if (perception) for (const key of MAP_KEYS) {
+    const blob = readMap(key);
+    if (blob) perception.maps[key] = blob;
+    const error = raw?.errors?.[key];
+    if (typeof error === 'string') perception.errors[key] = error.slice(0, 160);
   }
-  const normBytes = files.get('layers/normals.png') ?? (perception?.errors.normals?undefined:files.get('perception/normals.png'));
+  const objectMaskBlob = await validatedSavedCutout(maskBlob, savedObjectMask, perception);
+  const masterBlob = await restoreBlankTemplate(photo, maskBlob, perception, objectMaskBlob);
+  const normBytes = files.get('layers/normals.png');
   const normalsBlob = normBytes
     ? toBlob(normBytes, manifest.layersMime.normals || 'image/png')
-    : undefined;
+    : perception?.errors.normals ? undefined : perception?.maps.normals ?? readMap('normals');
 
-  const depthBytes = files.get('layers/depth.png');
+  const depthBytes = files.get('layers/depth.png') ?? files.get('layers/depth.webp');
   const depthBlob = depthBytes
     ? toBlob(depthBytes, manifest.layersMime.depth || 'image/png')
     : undefined;
@@ -380,6 +425,7 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
         }
       : undefined;
 
+  const mediaFiles = new Map<string, Blob>();
   const decodeMedia = async (
     fileName: string,
     originalName: string,
@@ -388,7 +434,8 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
   ): Promise<ArtworkMedia | null> => {
     const mediaBytes = files.get(fileName);
     if (!mediaBytes) return null;
-    const blob = toBlob(mediaBytes, mimeType);
+    const blob = mediaFiles.get(fileName) ?? toBlob(mediaBytes, mimeType);
+    mediaFiles.set(fileName, blob);
     const objectUrl = URL.createObjectURL(blob);
     if (kind === 'video') {
       const meta = await loadVideoMetadata(blob);
@@ -472,7 +519,8 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
     masterWidth: manifest.masterWidth,
     masterHeight: manifest.masterHeight,
     palette: manifest.palette,
-    surfaces,
+    surfaces: manifest.geometryMode === 'multi_face_3d'
+      ? calibrateBox(surfaces, manifest.masterWidth, manifest.masterHeight) : surfaces,
     compositing: {
       ...sceneFile.compositing,
       maskOffset: maskOffsetPx(sceneFile.compositing.maskOffset),
@@ -496,7 +544,7 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
       maskUrl: URL.createObjectURL(maskBlob),
       objectMaskBlob,
       objectMaskUrl: objectMaskBlob ? URL.createObjectURL(objectMaskBlob) : undefined,
-      objectBbox: manifest.objectBbox,
+      objectBbox: objectMaskBlob ? manifest.objectBbox : undefined,
       normalsBlob,
       normalsUrl: normalsBlob ? URL.createObjectURL(normalsBlob) : undefined,
       depthBlob,
@@ -511,6 +559,8 @@ async function readScene(files: Map<string, Uint8Array>): Promise<MockupScene> {
 export async function exportMockupProject(project: import('../types/mockup').MockupProject, options: ArchiveOptions) {
   checkProjectSize(project.scenes.length);
   const active = project.scenes.find((s) => s.id === project.activeSceneId) ?? project.scenes[0];
+  // A single photo needs only one Finder preview, thumbnail and ZIP.
+  if (project.scenes.length === 1 && project.layout === 'carousel') return exportMockupArchive(active, options);
   const entries: Array<{ name: string; data: Uint8Array }> = [];
   const enc = new TextEncoder();
   const records: Array<{ id: string; file: string }> = [];
@@ -522,20 +572,21 @@ export async function exportMockupProject(project: import('../types/mockup').Moc
     // Each image remains independently portable, including any faces visible only in that view.
     const result = await packScene(scene, {
       includeArtwork: options.includeArtwork,
+      staticBitmapsByElementId: options.staticBitmapsByElementId,
       onProgress: p => options.onProgress?.(90 * (i + p / 100) / project.scenes.length),
     }, artwork);
     if (scene === active && !preview) {
       preview = result.preview;
       thumbnail = result.thumbBlob;
     }
-    const file = `images/${i + 1}.mockup`;
+    const file = `images/${i + 1}${MOCKUP_FILE_EXTENSION}`;
     entries.push({ name: file, data: new Uint8Array(await result.blob.arrayBuffer()) });
     records.push({ id: scene.id, file });
   }
   if (!preview) throw new Error('Missing project preview.');
   const name = safeFileName(options.name || active.name || 'mockup');
   entries.push({ name: 'project.json', data: enc.encode(JSON.stringify({ version: 2, name, activeSceneId: active.id, layout: project.layout, images: records })) });
-  // Keep a standard manifest/thumbnail for fast file picker previews and legacy detection.
+  // Keep a standard manifest and thumbnail for project previews.
   entries.push({ name: 'manifest.json', data: enc.encode(JSON.stringify({ version: 2, name, geometryMode: active.geometryMode, masterWidth: active.masterWidth, masterHeight: active.masterHeight })) });
   thumbnail ??= await createThumbnailBlob(preview, 512);
   entries.push({ name: 'thumbnail.webp', data: new Uint8Array(await thumbnail.arrayBuffer()) });
@@ -543,7 +594,7 @@ export async function exportMockupProject(project: import('../types/mockup').Moc
   const zip = await wasmEngine.encodeMockupZip(entries);
   const blob = new Blob([preview, zip.buffer as ArrayBuffer], { type: 'application/octet-stream' });
   options.onProgress?.(100);
-  return { blob, filename: `${name}.mckp` };
+  return { blob, filename: name + MOCKUP_FILE_EXTENSION };
 }
 
 function readProjectIndex(bytes: Uint8Array) {
@@ -562,7 +613,7 @@ export class ProjectRecoveryRequired extends Error {
 }
 
 export async function importMockupProject(file: Blob, partIndex?: number): Promise<import('../types/mockup').MockupProject> {
-  const files = await wasmEngine.parseMockupZip(new Uint8Array(await file.arrayBuffer()));
+  const files = await wasmEngine.parseMockupZip(await archiveBytes(file));
   const meta = files.get('project.json');
   if (!meta) {
     const scene = await readScene(files);
@@ -599,7 +650,7 @@ export async function scrubLegacyArchive(file: Blob, nested = false): Promise<Bl
     let data = bytes;
     if (name.endsWith('.json')) {
       data = new TextEncoder().encode(JSON.stringify(readProjectJson(new TextDecoder().decode(bytes))));
-    } else if (!nested && name.endsWith('.mockup')) {
+    } else if (!nested && name.startsWith('images/')) {
       const cleaned = await scrubLegacyArchive(new Blob([bytes as Uint8Array<ArrayBuffer>]), true);
       data = new Uint8Array(await cleaned.arrayBuffer());
     }

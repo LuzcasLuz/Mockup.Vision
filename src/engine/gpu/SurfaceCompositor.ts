@@ -1,3 +1,4 @@
+import { boardAspect } from '../placements';
 import type { CanvasElement, MockupSurface } from '../../types/mockup';
 
 /**
@@ -11,7 +12,7 @@ export function renderSurfaceElementsToCanvas(
   maxDim = 1536,
   quality: 'fast' | 'high' = 'high'
 ): boolean {
-  const aspect = Math.max(0.25, Math.min(4, surface.aspectRatio || 1));
+  const aspect = boardAspect(surface.aspectRatio);
   const targetW = aspect >= 1 ? maxDim : Math.max(64, Math.round(maxDim * aspect));
   const targetH = aspect >= 1 ? Math.max(64, Math.round(maxDim / aspect)) : maxDim;
 
@@ -74,7 +75,7 @@ export function createFittedCanvasElement(
   surfaceAspect: number
 ): CanvasElement {
   const mediaAspect = media.width / Math.max(1, media.height);
-  const surfAspect = Math.max(0.25, Math.min(4, surfaceAspect || 1));
+  const surfAspect = boardAspect(surfaceAspect);
 
   let width: number;
   let height: number;

@@ -1,6 +1,9 @@
-import { clamp } from '../placements';
-import { rgbaToBlob } from '../imageUtils';
+import { clamp, placementIndex } from '../placements';
+import { blobToRgba, rgbaToBlob } from '../imageUtils';
 import { computeAlphaMaskBbox } from '../cutoutUtils';
+import { subjectFromAnalysis } from '../progressSubject';
+import type { Perception } from '../../types/mockup';
+import type { StructuralAnalysis } from './prompts';
 
 // Coordinate along the seven edges of the depth colour curve, with rounded
 // elbows. Project onto the closest segment in RGB, never onto luminance.
@@ -112,27 +115,102 @@ export function gray(values: Uint8Array, w: number, h: number) {
   return rgbaToBlob(rgba, w, h, 'image/png');
 }
 
-export async function objectAlpha(pixels: Uint8Array, w: number, h: number, grid?: { labels: Uint8Array; w: number; h: number }) {
-  const alpha = new Uint8Array(w * h);
-  let opaque = 0,
-    holes = 0,
-    inside = 0,
-    outside = 0;
-  for (let i = 0; i < alpha.length; i++) {
-    alpha[i] = pixels[4 * i + 3];
-    if (alpha[i] > 190) opaque++;
-    if (alpha[i] < 10) holes++;
-    if (grid && grid.labels[Math.floor((Math.floor(i / w) + .5) * grid.h / h) * grid.w +
-      Math.floor((i % w + .5) * grid.w / w)]) {
-      inside++;
-      if (alpha[i] < 64) outside++;
-    }
-    pixels.fill(255, 4 * i, 4 * i + 3);
+type SurfaceGrid = { labels: Uint8Array; w: number; h: number };
+
+/** The red channel is coverage for both red print and white body pixels.
+ * The difference between red and neutral independently locates the print.
+ * Previously saved photographic cutouts only have an alpha channel to check. */
+export function readObjectMask(
+  pixels: Uint8Array, w: number, h: number, grid: SurfaceGrid,
+  format: 'product' | 'alpha', analysis?: StructuralAnalysis
+) {
+  if (Math.abs(w * grid.h / (h * grid.w) - 1) > .01) {
+    throw new Error('The cutout framing differs from the photo. Retry the cutout.');
   }
-  if (opaque < 16 || holes < 16 || outside > inside * 0.1)
-    throw new Error('The cutout is opaque, empty or misaligned.');
+  const registered = format === 'product';
+  const alpha = new Uint8Array(w * h);
+  const area = new Uint32Array(256), overlap = new Uint32Array(256);
+  let opaque = 0, holes = 0, invalid = 0, print = 0, matched = 0, excess = 0;
+  for (let y = 0; y < h; y++) {
+    const row = Math.floor((y + .5) * grid.h / h) * grid.w;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x, k = i * 4;
+      const id = grid.labels[row + Math.floor((x + .5) * grid.w / w)];
+      let a = pixels[k + 3], mark = a >= 128;
+      if (registered) {
+        const r = pixels[k], g = pixels[k + 1], b = pixels[k + 2];
+        if (a < 250 || Math.abs(g - b) > 32 || Math.max(g, b) > r + 32 ||
+            (r > 32 && r < 223) || (g > 32 && g < 223)) invalid++;
+        // Suppress near-black noise in the margins without binarizing the edge.
+        a = r < 12 ? 0 : r > 243 ? 255 : r;
+        mark = r - Math.max(g, b) >= 128;
+      }
+      alpha[i] = a;
+      if (a > 190) opaque++;
+      if (a < 10) holes++;
+      if (id) {
+        area[id]++;
+        print++;
+        if (mark) {
+          overlap[id]++;
+          matched++;
+        }
+      } else if (registered && mark) excess++;
+    }
+  }
+  if (opaque < 16 || holes < 16 || invalid > alpha.length * .035)
+    throw new Error('The product mask is empty, opaque or has unexpected colors. Retry the cutout.');
+  // A large silhouette can contain 100% of the real display and still be
+  // wrong. Check the marked area in both directions, and each small copy too.
+  if (!print || matched < print * .9 || matched < (print + excess) * .8 ||
+      area.some((n, id) => n >= 16 && overlap[id] < n * .8))
+    throw new Error('The cutout does not align with the editable surfaces. Retry the cutout.');
+  // Also catch a grossly enlarged body around a correctly marked display,
+  // including old RGBA files. Labels and laptop screens can be much smaller
+  // than their product, so this guard applies only to edge-to-edge products.
+  const subject = analysis && subjectFromAnalysis(analysis);
+  if ((subject === 'phone' || subject === 'tablet' || subject === 'poster' || subject === 'card') &&
+      opaque > print * 2.25)
+    throw new Error('The cutout is too large for the product in the photo. Retry the cutout.');
+  return alpha;
+}
+
+export async function objectAlpha(
+  pixels: Uint8Array, w: number, h: number, grid: SurfaceGrid,
+  format: 'product' | 'alpha', analysis?: StructuralAnalysis
+) {
+  const alpha = readObjectMask(pixels, w, h, grid, format, analysis);
+  for (let i = 0; i < alpha.length; i++) {
+    pixels.fill(255, 4 * i, 4 * i + 3);
+    pixels[4 * i + 3] = alpha[i];
+  }
   return {
     objectMaskBlob: await rgbaToBlob(pixels, w, h, 'image/png'),
     objectBbox: computeAlphaMaskBbox(alpha, w, h, 20),
   };
+}
+
+export async function savedSurfaceGrid(mask: Blob): Promise<SurfaceGrid> {
+  // Nearest-neighbor sampling avoids inventing IDs between adjacent surfaces.
+  const { rgba, width: w, height: h } = await blobToRgba(mask, 1024, false);
+  const labels = new Uint8Array(w * h);
+  for (let i = 0; i < labels.length; i++) {
+    if (rgba[4 * i + 3] >= 128) labels[i] = Math.max(1, placementIndex(rgba[4 * i + 1]) + 1);
+  }
+  return { labels, w, h };
+}
+
+/** Check an older applied mask before it can affect the blank template,
+ * preview or export. Keep its source layer available for inspection. */
+export async function validatedSavedCutout(mask: Blob, object: Blob | undefined, perception?: Perception) {
+  if (!object || !perception) return object;
+  if (perception.errors.cutout) return;
+  try {
+    const { rgba, width, height } = await blobToRgba(object, 1024);
+    readObjectMask(rgba, width, height, await savedSurfaceGrid(mask), 'alpha', perception.analysis);
+    return object;
+  } catch (error) {
+    perception.errors.cutout = error instanceof Error ? error.message.slice(0, 160) : 'Invalid cutout.';
+    return;
+  }
 }

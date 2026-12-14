@@ -2,6 +2,7 @@ import type { MockupScene } from '../types/mockup';
 import { blobToRgba, rgbaToBlob } from './imageUtils';
 
 export const MAX_MASK_OFFSET = 8;
+export const DEFAULT_MASK_OFFSET = 2;
 export const MASK_OFFSET_STEP = 0.25;
 
 export function maskOffsetPx(value = 0) {

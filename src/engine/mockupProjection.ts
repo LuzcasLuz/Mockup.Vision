@@ -1,4 +1,5 @@
-import type { MockupScene, MockupSurface } from '../types/mockup';
+import { boardAspect } from './placements';
+import type { ArtworkPlacement, MockupScene, MockupSurface } from '../types/mockup';
 import { warpUv, unwarpUv, projectPoint as transform } from './placements';
 import type { CanvasPoint } from './canvasInteraction';
 import { FILM_LENS, getFilmStrength } from './gpu/FilmSimulation';
@@ -103,7 +104,7 @@ export function artworkProjection(scene: MockupScene, surface: MockupSurface, vi
     ? warp(scene, surface, field) : null;
   const inv = placement?.invHomography ?? surface.invHomography;
   const matrix = inverse(inv);
-  const aspect = clamp(surface.aspectRatio || 1, .25, 4);
+  const aspect = boardAspect(surface.aspectRatio);
   const toUV = ({ x, y }: CanvasPoint) => {
     if (curved) return curved.toUV(x, y);
     const uv = transform(inv, x, y);
@@ -119,5 +120,7 @@ export function artworkProjection(scene: MockupScene, surface: MockupSurface, vi
     const width = Math.max(60, Math.hypot(a.x - b.x, a.y - b.y));
     return { x: width, y: width / aspect };
   }
-  return { aspect, toUV, project, boardSize, curved: !!curved || !!placement?.mesh };
+  const shape: ArtworkPlacement['shape'] = placement?.mesh ? placement.shape
+    : !curved ? 'plane' : scene.geometryMode === 'cylindrical' ? 'cylinder' : 'fold';
+  return { aspect, toUV, project, boardSize, shape };
 }

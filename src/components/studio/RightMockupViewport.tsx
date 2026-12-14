@@ -2,7 +2,6 @@ import { inspectionLayers, mapNames } from '../../engine/layers';
 import { LayerStrip, MapButton, MapProgress, hasLayerPreview, type MapJob } from './LayerStrip';
 import { designTokens } from '../../design/tokens';
 import { appliedMaskPixels } from '../../engine/maskOffset';
-import type { MapKey } from '../../types/mockup';
 import { releaseSceneUrls } from '../../engine/project';
 import { requestAiConsent } from '../../store/useAiConsent';
 import { Wordmark } from '../Wordmark';
@@ -16,7 +15,7 @@ import { MockupGpuRenderer } from '../../engine/gpu/MockupRenderer';
 import { renderSurfaceElementsToCanvas } from '../../engine/gpu/SurfaceCompositor';
 import { triggerBrowserDownload } from '../../engine/gpu/exporter';
 import { hasVideo } from '../../engine/gpu/exportPlan';
-import { createAmbientBackdropUrl, isImageFile, isVideoFile, rgbaToBlob } from '../../engine/imageUtils';
+import { artworkFiles, createAmbientBackdropUrl, isArtworkDrag, rgbaToBlob } from '../../engine/imageUtils';
 import { getSceneControlShades } from '../../engine/paletteUtils';
 import { getActiveSceneViewRect } from '../../engine/cutoutUtils';
 import { useIsMobile, useTrayLayout } from '../../hooks/useIsMobile';
@@ -33,16 +32,16 @@ import { PillButton, IconButton } from '../ui/Controls';
 import { OpeningPasses } from './MockupPasses';
 import { SelectionDeck, type SelectionOption } from '../SelectionDeck';
 import { MATCH_CUT_IN, SNAP_LAYOUT, SNAP_TAP, useMatchCut } from '../motionConfig';
-import type { CanvasElement, CropState, Point2D } from '../../types/mockup';
+import type { CanvasElement, CropState, MockupSurface, Point2D } from '../../types/mockup';
 
-type MapAction = MapKey | 'savedIds';
+type MapAction = MapJob['key'];
 
 interface RightMockupViewportProps {
   mediaReady: boolean;
   mediaByElementId: Map<string, TexImageSource>;
   staticBitmapsByElementId: Map<string, ImageBitmap>;
   mediaVersion: number;
-  onAddFile?: (surfaceId: number, file: File) => void;
+  onAddFile: (surfaceId: number, file: File) => void;
 }
 
 const CROP_PRESETS: Array<{ id: CropState['aspectLock']; label: string; ratio?: number }> = [
@@ -157,7 +156,10 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
   const [extracting, setExtracting] = useState(false);
   const cutoutBusy = extracting || pendingMap?.key === 'cutout';
   const [cutoutError, setCutoutError] = useState<string | null>(null);
-  const [dragDepthRef, dragHoverRight, setDragHoverRight] = useFileDragState(false);
+  const [dragDepthRef, dropTarget, setDropTarget] = useFileDragState<{
+    surface: MockupSurface; placement: number;
+  } | null>(null);
+  const dragHoverRight = !!dropTarget;
   const [justDroppedRight, setJustDroppedRight] = useState(false);
   const [zoomOn, setZoomOn] = useState(false);
   const loupeActive = zoomOn && gpuReady && !dragHoverRight && !justDroppedRight &&
@@ -242,7 +244,7 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
       disposed = true;
       window.clearTimeout(settleTimerRef.current);
     };
-  }, [scene?.id, scene?.layers.masterBlob, scene?.layers.maskBlob]);
+  }, [scene?.id, scene?.layers.masterBlob, scene?.layers.maskBlob, scene?.layers.whitePlateBlob, scene?.layers.reflectionBlob]);
 
   useEffect(() => {
     if (previewFailed) return notify('Live preview unavailable. Edits may not appear on the photo.', 'error');
@@ -752,6 +754,17 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
 
   // Interactive 4-corner pin dragging for precision manual perspective tweaks (respects zoomed transparent cutout rect too!)
   const baseSurface = scene.surfaces.find((s) => s.id === activeSurfaceId) || scene.surfaces[0];
+  const dropFace = (event: React.DragEvent) =>
+    (gpuReady && artwork.pickFace(event)) || (baseSurface && { surface: baseSurface, placement: artwork.placementIndex });
+  const showDropFace = (event: React.DragEvent) => {
+    const hit = dropFace(event);
+    if (hit && (hit.surface !== dropTarget?.surface || hit.placement !== dropTarget.placement)) {
+      setDropTarget({ surface: hit.surface, placement: hit.placement });
+    }
+  };
+  const dropCorners = dropTarget && scene.surfaces.length > 1
+    ? (dropTarget.surface.placements?.[dropTarget.placement] ?? dropTarget.surface).corners
+    : null;
   const placement = baseSurface?.placements?.[artwork.placementIndex];
   const activeSurf = placement ? { ...baseSurface, ...placement } : baseSurface;
   const updatePins = (corners: typeof activeSurf.corners, gesture?: symbol) =>
@@ -837,7 +850,8 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
 
   const updateMap = async (key: MapAction, enableCutout = false, capture?: () => void) => {
     if (pendingMap || useAppStore.getState().scene !== scene) return;
-    if (key !== 'savedIds') {
+    const local = key === 'savedIds' || key === 'lighting';
+    if (!local) {
       if (!apiKey) {
         setApiModalOpen(true);
         return;
@@ -846,14 +860,15 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
       const request = key === 'mask' ? 'a new printable alpha mask' : 'a new ' + mapNames[key] + ' map';
       if (!window.confirm('Send the photo to Google for ' + request + '? API charges may apply.')) return;
     }
-    const job = { key, sceneId: scene.id, started: performance.now(), applying: key === 'savedIds' };
+    const job = { key, sceneId: scene.id, started: performance.now(), applying: local };
     dismissMapError.current?.();
     setFailedMap(undefined);
     setPendingMap(job);
     let receivedMask: Blob | undefined;
     try {
-      const { useSavedSurfaceIds, regenerateMap } = await import('../../engine/gemini/pipeline');
-      const next = key === 'savedIds' ? await useSavedSurfaceIds(scene) : await regenerateMap(
+      const { useSavedSurfaceIds, regenerateMap, rebuildLighting } = await import('../../engine/gemini/pipeline');
+      const next = key === 'lighting' ? await rebuildLighting(scene)
+        : key === 'savedIds' ? await useSavedSurfaceIds(scene) : await regenerateMap(
         apiKey, scene, key, png => {
           if (key === 'mask') receivedMask = png;
           setPendingMap({ ...job, applying: true });
@@ -870,7 +885,9 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
           setRejectedMask(undefined);
           setMaskOverlay(false);
         }
-        notify(key === 'savedIds' ? 'Using the original Surface IDs.' : mapNames[key] + ' updated.', 'success');
+        notify(key === 'lighting' ? 'Lighting rebuilt from saved plates.'
+          : key === 'white' ? 'Blank template and lighting updated.'
+          : key === 'savedIds' ? 'Using the original Surface IDs.' : mapNames[key] + ' updated.', 'success');
       }
     } catch (e) {
       const fallback = key === 'savedIds' ? 'Could not apply the saved surface map.' : 'Could not regenerate map.';
@@ -897,7 +914,8 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
     }
   };
   const mapAction = layer.key ?? layer.source;
-  const busyKey = pendingMap?.sceneId === scene.id ? (pendingMap.key === 'savedIds' ? 'mask' : pendingMap.key) : undefined;
+  const busyKey = pendingMap?.sceneId === scene.id ? (pendingMap.key === 'savedIds' ? 'mask'
+    : pendingMap.key === 'lighting' ? (debugView === 3 ? 'black' : 'white') : pendingMap.key) : undefined;
   const activeJob = busyKey && busyKey === mapAction ? pendingMap : undefined;
   const perception = scene.layers.perception;
   const canUseIds = debugView === 1 && perception?.maps.regions && !perception.maps.mask && !perception.maskSource;
@@ -907,7 +925,8 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
     ? currentImage?.size ?? (blob ? 'Loading…' : `${scene.masterWidth} × ${scene.masterHeight}`)
     : layer.error ? 'Failed' : 'Unavailable';
   const saveLayer = debugView === 1 ? downloadMask
-    : debugView >= 7 && blob ? () => triggerBrowserDownload(blob, layer.title + '.png') : undefined;
+    : (debugView >= 7 || (debugView === 5 && perception?.template)) && blob
+      ? () => triggerBrowserDownload(blob, layer.title + (blob.type === 'image/webp' ? '.webp' : '.png')) : undefined;
   const shades = getSceneControlShades(scene.palette);
   const toolTheme = {
     '--ui-track': shades.controlBg,
@@ -937,8 +956,23 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
             <Icon name="download" size="inline" />
           </IconButton>}
         </div>
+        {debugView === 0 && entries.map((entry, index) => {
+          const key = entry.key;
+          if (!key || !entry.error || hasLayerPreview(entry, index)) return null;
+          return <PillButton key={key} size="compact" title={entry.error} disabled={!!pendingMap}
+            onClick={() => void updateMap(key)}>
+            {busyKey === key ? 'Retrying' : 'Retry'} {entry.title}
+          </PillButton>;
+        })}
         {canUseIds && <PillButton disabled={!!pendingMap} onClick={() => void updateMap('savedIds')}
           title="Use the original color segmentation from Google without a new request">Use saved Surface IDs</PillButton>}
+        {debugView === 1 && perception?.maskSource === 'regions' &&
+          <p className="ui-type-caption px-[var(--ui-space-3)]">Mask built locally from Surface IDs. Generating a separate AI mask may incur a charge.</p>}
+        {debugView === 5 && perception?.template === 'neutral' &&
+          <p className="ui-type-caption px-[var(--ui-space-3)]">Using a plain white fill. Generate the white plate to restore lighting and texture.</p>}
+        {(debugView === 2 || debugView === 3) && perception?.maps.white && !perception.errors.white &&
+          <PillButton disabled={!!pendingMap} onClick={() => void updateMap('lighting')}
+            title="Recalculate shadows and glare locally from saved plates without an API request">Rebuild lighting</PillButton>}
         {layer.error && !activeJob && <p role="alert" className="ui-type-caption px-[var(--ui-space-3)]">{layer.error}</p>}
         {mapAction === 'mask' && rejectedMask && !activeJob && <div className="ui-type-caption p-[var(--ui-space-3)]">
           <p>Previous mask kept. {rejectedMask.reason}</p>
@@ -964,42 +998,38 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
         setCropMenuOpen(false);
       }}
       onDragEnter={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!isArtworkDrag(e.dataTransfer)) return;
         e.preventDefault();
         dragDepthRef.current += 1;
-        setDragHoverRight(true);
+        showDropFace(e);
       }}
       onDragOver={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!isArtworkDrag(e.dataTransfer)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = 'copy';
+        showDropFace(e);
       }}
       onDragLeave={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!isArtworkDrag(e.dataTransfer)) return;
         e.preventDefault();
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-        if (dragDepthRef.current === 0) setDragHoverRight(false);
+        if (dragDepthRef.current === 0) setDropTarget(null);
       }}
       onDrop={(e) => {
         e.preventDefault();
         dragDepthRef.current = 0;
-        setDragHoverRight(false);
-        if (!onAddFile || !activeSurf) return;
-        const files = e.dataTransfer.files;
-        if (!files?.length) return;
-        const target = gpuReady && !editPinsMode && !scene.crop.active ? artwork.pickFace(e)?.surface ?? activeSurf : activeSurf;
-        let added = false;
-        for (const f of Array.from(files)) {
-          if (isImageFile(f) || isVideoFile(f)) {
-            if (!added && target.id !== activeSurf.id) useAppStore.getState().setActiveSurfaceId(target.id);
-            onAddFile(target.id, f);
-            added = true;
-          }
+        setDropTarget(null);
+        const target = dropFace(e)?.surface;
+        if (!target) return;
+        const files = artworkFiles(e.dataTransfer);
+        if (!files.length) {
+          if (isArtworkDrag(e.dataTransfer)) notify('Drop an image or video file, or copy the image and paste it here.', 'info');
+          return;
         }
-        if (added) {
-          setJustDroppedRight(true);
-          window.setTimeout(() => setJustDroppedRight(false), 180);
-        }
+        if (target.id !== activeSurfaceId) useAppStore.getState().setActiveSurfaceId(target.id);
+        for (const file of files) onAddFile(target.id, file);
+        setJustDroppedRight(true);
+        window.setTimeout(() => setJustDroppedRight(false), 180);
       }}
       className={`relative w-full h-full overflow-clip flex items-center justify-center select-none ${
         isMobile
@@ -1069,7 +1099,7 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
             lastTap.current = { time: e.timeStamp, x: e.clientX, y: e.clientY };
             if (prior && e.timeStamp - prior.time < 350 && Math.hypot(e.clientX - prior.x, e.clientY - prior.y) < 24) toggleCrop();
           }}
-          animate={{ scale: dragHoverRight ? 1.024 : justDroppedRight ? 0.98 : 1 }}
+          animate={{ scale: dragHoverRight && !dropCorners ? 1.024 : justDroppedRight ? 0.98 : 1 }}
           transition={SNAP_LAYOUT}
           style={{ zIndex: 10, backgroundColor: !gpuReady || isTransparent ? 'transparent' : shades.rightBg }}
           className={`absolute inset-0 w-full h-full ${
@@ -1115,12 +1145,17 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
             <AnimatePresence>
               {activeJob && mapAction && <MapProgress key={activeJob.started} job={activeJob} name={mapNames[mapAction]} />}
             </AnimatePresence>
-            {dragHoverRight && !layersViewOpen && (
+            {dropTarget && !layersViewOpen && (
               <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
-                <div
+                {dropCorners ? (
+                  <svg className="absolute inset-0 size-full" aria-hidden>
+                    <polygon points={dropCorners.map(artwork.toFrame).map(p => `${p.x},${p.y}`).join(' ')}
+                      fill={shades.accentLight} fillOpacity={0.3} stroke={shades.accentLight} strokeWidth={2} strokeLinejoin="round" />
+                  </svg>
+                ) : <div
                   className="absolute inset-0 opacity-18"
                   style={{ backgroundColor: shades.accentLight }}
-                />
+                />}
                 <span
                   style={{ borderColor: shades.accentLight }}
                   className="absolute top-4 left-4 w-6 h-6 border-t-[3px] border-l-[3px] rounded-tl-[6px]"
@@ -1140,13 +1175,15 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
                 <motion.div
                   {...cut.label}
                   style={{
+                    alignSelf: dropCorners ? 'flex-start' : 'center',
+                    marginTop: dropCorners ? 'var(--ui-space-4)' : undefined,
                     backgroundColor: shades.panelDark,
                     color: shades.accentLight,
                     borderColor: shades.accentLight,
                   }}
                   className="relative px-[var(--ui-space-4)]  py-[var(--ui-space-2)]  rounded-full border ui-type-body font-ui font-medium tracking-[-0.01em] shadow-[0_14px_38px_rgba(0,0,0,0.44)]"
                 >
-                  Drop to fill
+                  {dropCorners ? `Drop on face ${dropTarget.surface.label}` : 'Drop to fill'}
                 </motion.div>
               </div>
             )}
@@ -1155,7 +1192,7 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
           {loupeActive && available && <PreviewLoupe mapImage={debugView >= 7 ? currentImage?.image : undefined} scene={scene} media={mediaByElementId} originals={staticBitmapsByElementId}
             mediaVersion={mediaVersion} debugView={renderView} source={canvasRef} refresh={refreshLoupe} width={frameW} height={frameH} palette={shades} />}
           {selection && <ProjectedSelection mockup
-            geometry={projectSelection(selection.element, selection.projection.aspect, selection.projection.project, selection.guides, selection.projection.curved)}
+            geometry={projectSelection(selection.element, selection.projection.aspect, selection.projection.project, selection.guides, selection.projection.shape)}
             color={shades.accentLight} ring={shades.panelDark} onStart={artwork.startHandle}
           />}
 
@@ -1515,6 +1552,7 @@ export const RightMockupViewport: React.FC<RightMockupViewportProps> = ({
       {layerPanel}
       {/* Drawers & Popovers */}
       <ExportPopover
+        ready={gpuReady && !pendingMap}
         mediaByElementId={mediaByElementId}
         staticBitmapsByElementId={staticBitmapsByElementId}
       />

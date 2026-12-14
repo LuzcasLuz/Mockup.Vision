@@ -98,12 +98,12 @@ export const ApiKeySheet: React.FC = () => {
       desktop={decide ? {
         portal: true,
         backdrop: 'fixed inset-0 z-[98] bg-black/35',
-        className: 'fixed inset-0 m-auto z-[99] h-fit max-h-[90dvh] overflow-y-auto w-[var(--ui-panel-wide-width)] flex flex-col gap-[var(--ui-space-5)]',
+        className: 'gemini-consent fixed inset-0 m-auto z-[99] h-fit max-h-[90dvh] overflow-y-auto w-[var(--ui-panel-wide-width)] flex flex-col gap-[var(--ui-space-6)]',
       } : {
         presentation: 'sheet',
         style: { minHeight: API_SHEET_HEIGHT, maxHeight: '100%' },
         backdrop: 'absolute inset-0 z-40 bg-black/25',
-        className: 'absolute inset-x-0 bottom-0 z-50 overflow-y-auto flex flex-col justify-between gap-[var(--ui-space-3)] select-none',
+        className: 'api-key-sheet absolute inset-x-0 bottom-0 z-50 overflow-y-auto flex flex-col justify-between gap-[var(--ui-space-5)] select-none',
       }}>
       {decide ? <>
         <h2 className="font-display ui-type-wordmark outline-none" ref={heading} tabIndex={-1} data-tray-focus>
@@ -122,11 +122,11 @@ export const ApiKeySheet: React.FC = () => {
       </> : <>
         <div className="flex flex-wrap items-start justify-between gap-[var(--ui-space-2)]">
           <h2 className="font-display ui-type-wordmark">Gemini<br />API key</h2>
-          <div className="flex items-center">
+          <div className="api-key-links flex font-display ui-type-wordmark">
             <a href="/privacy.html" target="_blank" rel="noreferrer" aria-label="Privacy, terms and source"
-              title="Privacy, terms and source" className="btn-tactile ui-pill" data-size="icon"><Icon name="info" size="inline" /></a>
+              title="Privacy, terms and source">?</a>
             <a href="https://aistudio.google.com/api-keys" target="_blank" rel="noreferrer"
-              className="ui-pill btn-tactile" data-size="compact">Get key <Icon name="external" size="compact" /></a>
+              aria-label="Get a Gemini API key" title="Get a Gemini API key">Get</a>
           </div>
         </div>
         {errorText && <p id="key-feedback" role="alert" className="ui-type-caption break-words">{errorText}</p>}

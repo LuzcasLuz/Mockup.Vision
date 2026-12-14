@@ -46,7 +46,7 @@ private/
 *.mckp.png
 *.mckup.png
 *.mockup.png
-!public/examples/*.mockup
+!public/examples/*.mckp
 *.zip
 *.har
 *.trace

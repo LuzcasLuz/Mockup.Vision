@@ -1,10 +1,11 @@
-export const MOCKUP_FILE_EXTENSION = /\.(mockup|mckp|mckup)(\.png)?$/i;
-export const LOAD_FILE_ACCEPT = '.mockup,.mckp,.mckup,image/*';
+export const MOCKUP_FILE_EXTENSION = '.mckp';
+export const LOAD_FILE_ACCEPT = `${MOCKUP_FILE_EXTENSION},image/*`;
 
 /** One portable base for media downloads, editable projects and archive metadata. */
 export function safeFileName(name: string): string {
   const base = name.normalize('NFC').trim()
-    .replace(MOCKUP_FILE_EXTENSION, '')
+    // Strip pasted suffixes so a download never becomes "name.mockup.mckp".
+    .replace(/(?:\.(?:mckp|mockup|mckup)(?:\.png)?)+$/i, '')
     .replace(/[<>:"/\\|?*\p{Cc}]+/gu, '-')
     .replace(/^[. ]+|[. ]+$/g, '');
   if (!base || /^-+$/.test(base)) return 'mockup';

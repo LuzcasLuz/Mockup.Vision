@@ -56,7 +56,7 @@ export function OpeningPasses({ scene, ready, interrupted }: {
     if (l.depthBlob) passes.push({ kind: 'depth', blob: l.depthBlob });
     if (l.normalsBlob) passes.push({ kind: 'normals', blob: l.normalsBlob });
     passes.push({ kind: 'mask', blob: l.perception?.maps.mask ?? l.maskBlob });
-    passes.push({ kind: 'white', blob: l.perception?.maps.white ?? l.whitePlateBlob });
+    passes.push({ kind: 'white', blob: l.perception?.template ? l.masterBlob : l.perception?.maps.white ?? l.whitePlateBlob });
     return { id: scene.id, rect: getActiveSceneViewRect(scene), passes };
   });
   const [done, setDone] = useState(false);

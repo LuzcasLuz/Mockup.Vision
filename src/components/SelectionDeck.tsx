@@ -1,6 +1,7 @@
 import { ResponsivePanel } from './ui/ResponsivePanel';
 import { PillButton } from './ui/Controls';
 import type { SceneMiniPalette } from '../engine/paletteUtils';
+import { TARGET_RESOLUTIONS, type TargetResolution } from '../types/mockup';
 
 export interface SelectionOption<T extends string> {
   value: T;
@@ -29,6 +30,13 @@ interface SelectionDeckProps<T extends string> {
   theme: 'light' | SceneMiniPalette;
   /** Optional width override class */
   widthClass?: string;
+}
+
+const resolutionOptions = TARGET_RESOLUTIONS.map(value => ({ value, label: value }));
+
+export function ResolutionDeck(props: Pick<SelectionDeckProps<TargetResolution>, 'open' | 'onClose' | 'title' | 'value' | 'onSelect'>) {
+  return <SelectionDeck {...props} options={resolutionOptions} columns={4} align="right" theme="light"
+    widthClass="w-[clamp(248px,calc(58vw-156px),384px)]" />;
 }
 
 export function SelectionDeck<T extends string>({

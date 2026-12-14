@@ -67,6 +67,13 @@
   .mobile-home {
     padding-block: var(--ui-space-8) calc(var(--ui-space-8) + env(safe-area-inset-bottom, 0px));
   }
+  .mobile-brand { padding-top: calc(var(--ui-space-6) + env(safe-area-inset-top, 0px)); }
+  .home-rail {
+    --example-grid-limit: clamp(188px, 30dvh, 280px);
+    /* Reserve the two-line wordmark and two rows of photos even while stacked. */
+    min-height: calc(env(safe-area-inset-top, 0px) + var(--ui-space-6) + 1.1 * var(--ui-type-brand-mobile-size)
+      + var(--ui-space-3) + var(--example-grid-limit) / 2 + var(--ui-layout-mobile-gutter));
+  }
 
   .mobile-notices { top: var(--ui-layout-mobile-toolbar-top); }
   .ui-field { font-size: var(--ui-type-input-size); }
@@ -96,6 +103,17 @@
   .mobile-home { padding-block: var(--ui-space-4) var(--mobile-bottom); }
   .mobile-home .ui-type-display { font-size: var(--ui-space-10); }
   .create-view .create-references { max-height: 24dvh; }
+  .home-rail { --ui-type-brand-mobile-size: 12dvh; }
+}
+@media (480px <= width < 768px) and (height < 560px) {
+  .home-rail {
+    --ui-layout-mobile-gutter: var(--ui-space-3);
+    --example-size: max(var(--ui-control-icon), 14dvh);
+    --example-columns: 7;
+    --example-grid-limit: 100%;
+    min-height: calc(env(safe-area-inset-top, 0px) + var(--ui-space-8) + 14dvh + var(--example-size));
+  }
+  .home-rail .mobile-brand { padding-top: calc(var(--ui-space-3) + env(safe-area-inset-top, 0px)); }
 }
 
 /* A short landscape screen has space for two work areas side by side. */
@@ -224,6 +242,13 @@ body:has(.tray-root .studio-layers) .studio-tray::after {
 .tray-content.studio-info .tray-title { margin-bottom: var(--ui-space-1); }
 .studio-unsaved .ui-pill { padding-inline: var(--ui-space-2); }
 .studio-adjustments .ui-slider-column { min-height: calc(var(--ui-slider-compact-height) + var(--ui-space-12)); }
-.api-key-tray { display: flex; flex-direction: column; gap: var(--ui-space-6); }
+.api-key-tray {
+  --ui-layout-mobile-gutter: clamp(var(--ui-space-6), 7vw, var(--ui-space-8));
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-6);
+  padding-top: var(--ui-space-2);
+  padding-bottom: calc(var(--ui-layout-mobile-gutter) + env(safe-area-inset-bottom, 0px));
+}
 .variation-control { display: grid; grid-template-columns: 1fr auto; align-items: center; row-gap: var(--ui-space-3); }
 .variation-control input { grid-column: 1 / -1; width: 100%; height: var(--ui-control-icon); accent-color: var(--ui-ink); }

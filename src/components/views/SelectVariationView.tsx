@@ -4,15 +4,9 @@ import { useTrayLayout } from '../../hooks/useIsMobile';
 import { useAppStore } from '../../store/useAppStore';
 import { startImageProcessing } from './imageProcessing';
 import { Icon } from '../Icons';
-import { SelectionDeck, type SelectionOption } from '../SelectionDeck';
+import { ResolutionDeck } from '../SelectionDeck';
 import { VariationWall } from './VariationWall';
 import { SNAP_TAP, useMatchCut } from '../motionConfig';
-import type { TargetResolution } from '../../types/mockup';
-
-const RESOLUTION_OPTIONS: SelectionOption<TargetResolution>[] = [
-  { value: '4K', label: '4K' },
-  { value: '8K', label: '8K' },
-];
 
 export const SelectVariationView: React.FC = () => {
   const isMobile = useTrayLayout();
@@ -60,17 +54,12 @@ export const SelectVariationView: React.FC = () => {
             <span>{targetResolution}</span>
             <Icon name="expand" size="inline" className={resModalOpen ? 'rotate-180' : ''} />
           </motion.button>
-          <SelectionDeck
+          <ResolutionDeck
             open={resModalOpen}
             onClose={() => setResModalOpen(false)}
             title="Image size"
-            options={RESOLUTION_OPTIONS}
             value={targetResolution}
             onSelect={setTargetResolution}
-            columns={2}
-            align="right"
-            theme="light"
-            widthClass="w-48"
           />
         </div>
 

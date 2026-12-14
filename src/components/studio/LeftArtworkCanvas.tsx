@@ -1,9 +1,10 @@
+import { boardAspect } from '../../engine/placements';
 import { designTokens } from '../../design/tokens';
 import { transformCanvasElement, type ElementHandle as HandleType, type SnapGuides } from '../../engine/canvasInteraction';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { useAppStore } from '../../store/useAppStore';
-import { isImageFile, isVideoFile } from '../../engine/imageUtils';
+import { artworkFiles, isArtworkDrag, isImageFile, isVideoFile } from '../../engine/imageUtils';
 import { safeFileName } from '../../engine/fileName';
 import { IconButton } from '../ui/Controls';
 import { getSceneControlShades } from '../../engine/paletteUtils';
@@ -323,24 +324,21 @@ export const LeftArtworkCanvas: React.FC<LeftArtworkCanvasProps> = ({
   };
 
   const handlePanelDragEnter = (e: React.DragEvent) => {
-    if (show3DCube) return;
-    if (!e.dataTransfer.types.includes('Files')) return;
+    if (show3DCube || !isArtworkDrag(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
     setDragHover(true);
   };
 
   const handlePanelDragOver = (e: React.DragEvent) => {
-    if (show3DCube) return;
-    if (!e.dataTransfer.types.includes('Files')) return;
+    if (show3DCube || !isArtworkDrag(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     if (!dragHover) setDragHover(true);
   };
 
   const handlePanelDragLeave = (e: React.DragEvent) => {
-    if (show3DCube) return;
-    if (!e.dataTransfer.types.includes('Files')) return;
+    if (show3DCube || !isArtworkDrag(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -354,16 +352,9 @@ export const LeftArtworkCanvas: React.FC<LeftArtworkCanvasProps> = ({
     e.stopPropagation();
     dragDepthRef.current = 0;
     setDragHover(false);
-    const files = e.dataTransfer.files;
-    if (!files?.length) return;
-    let added = false;
-    for (const f of Array.from(files)) {
-      if (isImageFile(f) || isVideoFile(f)) {
-        onAddFile(activeSurface.id, f);
-        added = true;
-      }
-    }
-    if (added) triggerDropFeedback();
+    const files = artworkFiles(e.dataTransfer);
+    for (const file of files) onAddFile(activeSurface.id, file);
+    if (files.length) triggerDropFeedback();
   };
 
   /**
@@ -437,7 +428,7 @@ export const LeftArtworkCanvas: React.FC<LeftArtworkCanvasProps> = ({
     window.addEventListener('pointercancel', onUp);
   };
 
-  const aspect = Math.max(0.25, Math.min(4.0, activeSurface.aspectRatio || 0.53));
+  const aspect = boardAspect(activeSurface.aspectRatio || 0.53);
   const hasElements = activeSurface.elements.length > 0;
 
   // High-contrast tactile selection colors derived directly from the mockup's extracted OKLCH palette
@@ -464,10 +455,10 @@ export const LeftArtworkCanvas: React.FC<LeftArtworkCanvasProps> = ({
   let artH: number;
   if (maxArtW / Math.max(1, maxArtH) > aspect) {
     artH = Math.max(48, Math.round(maxArtH));
-    artW = Math.max(48, Math.round(artH * aspect));
+    artW = Math.max(1, Math.round(artH * aspect));
   } else {
     artW = Math.max(48, Math.round(maxArtW));
-    artH = Math.max(48, Math.round(artW / aspect));
+    artH = Math.max(1, Math.round(artW / aspect));
   }
 
   const gutter=isMobile?5:9;
@@ -569,6 +560,9 @@ export const LeftArtworkCanvas: React.FC<LeftArtworkCanvasProps> = ({
 
       {show3DCube ? (
         <Proxy3DCanvas
+          key={scene.id}
+          imageWidth={scene.masterWidth}
+          imageHeight={scene.masterHeight}
           onUnavailable={() => setCubeUnavailable(true)}
           surfaces={scene.surfaces}
           activeSurfaceId={activeSurfaceId}
@@ -615,7 +609,7 @@ export const LeftArtworkCanvas: React.FC<LeftArtworkCanvasProps> = ({
             onClick={()=>{setActiveSurfaceId(facing.id);setSelectedElementId(null);}}
             onDrop={e=>{
               e.preventDefault();e.stopPropagation();setActiveSurfaceId(facing.id);setDragHover(false);dragDepthRef.current=0;
-              for(const file of Array.from(e.dataTransfer.files)) if(isImageFile(file)||isVideoFile(file)) onAddFile(facing.id,file);
+              for (const file of artworkFiles(e.dataTransfer)) onAddFile(facing.id, file);
             }}
             className="absolute overflow-hidden rounded-[var(--ui-radius-canvas)] cursor-pointer ring-1 ring-black/10"
             style={{...CHECKERBOARD_STYLE,left:activeSurface===firstPage?artW+gutter:0,top:flatHeaderHeight,width:peerW,height:artH}}>

@@ -173,6 +173,16 @@ pub extern "C" fn estimate_3d_faces_meta(
     vision_decode::estimate_3d_faces_meta(normals, labels, width, height, num_surfaces, out);
 }
 
+/// Refine an owned, one-byte-per-pixel coverage plane in place.
+#[no_mangle]
+pub extern "C" fn refine_surface_alpha(ptr: *mut u8, len: usize, width: usize) {
+    if ptr.is_null() || width == 0 || len % width != 0 {
+        return;
+    }
+    let alpha = unsafe { slice::from_raw_parts_mut(ptr, len) };
+    intrinsic::refine_surface_alpha(alpha, width);
+}
+
 /// Fast edge-aware Guided Filter mask upsampler (2K mask -> 4K/8K pixel-locked alpha).
 #[no_mangle]
 pub extern "C" fn guided_upsample_alpha(
@@ -448,7 +458,7 @@ mod tests {
         assert_eq!(name0, b"manifest.json");
         assert_eq!(data0, b"{\"version\":1}");
 
-        // Verify PNG+ZIP polyglot (`.mckp.png`) prepended with PNG bytes parses identically!
+        // A .mckp archive should parse identically with a PNG preview.
         let mut polyglot = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xDE, 0xAD, 0xBE, 0xEF];
         polyglot.extend_from_slice(&buf);
         let mut toc2 = [0u32; 16];

@@ -1,4 +1,5 @@
 import { requestAiConsent } from '../../store/useAiConsent';
+import { subjectFromText } from '../../engine/progressSubject';
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { beginLoad, useAppStore } from '../../store/useAppStore';
@@ -62,7 +63,8 @@ export const CreateView: React.FC<{ draftRef: React.RefObject<string> }> = ({ dr
     if (!apiKey) { setApiModalOpen(true); return; }
     if (!await requestAiConsent() || useAppStore.getState().stage !== 'create') return;
     setErrorMessage(null);
-    setProgress({ percent: 3, label: 'Creating 16 previews' });
+    const subject = subjectFromText(draft);
+    setProgress({ percent: 3, label: 'Creating 16 previews', subject });
     setDraft('');
     setStage('generating_previews');
     const current = beginLoad();
@@ -76,13 +78,13 @@ export const CreateView: React.FC<{ draftRef: React.RefObject<string> }> = ({ dr
       const tiles = await generateVariations({ apiKey, prompt: draft.trim(), aspectRatio,
         referenceImages: images, variationStrength,
         onPreview: blob => { if (current()) useAppStore.setState({ progressFrame: { blob, kind: 'preview' } }); },
-        onProgress: info => { if (current()) setProgress(info); } });
+        onProgress: info => { if (current()) setProgress({ ...info, subject }); } });
       if (current()) await waitForSmoothProgress100(setProgress);
       if (!current()) {
         tiles.forEach(tile => URL.revokeObjectURL(tile.url));
         return;
       }
-      setVariations(tiles); setStage('select_variation');
+      setVariations(tiles.map(tile => ({ ...tile, subject }))); setStage('select_variation');
     } catch (err) {
       if (!current()) return;
       setErrorMessage(err instanceof Error ? err.message : 'Could not generate previews.');

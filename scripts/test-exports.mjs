@@ -25,9 +25,10 @@ try {
   const video = { elements: [{ media: { kind: 'video' } }] };
   assert.equal(hasVideo({ surfaces: [{ elements: [] }, still] }), false);
   assert.equal(hasVideo({ surfaces: [still, video] }), true);
-  assert.deepEqual(resolutionOptions(1152), [{ label: 'Original', value: 1152 }]);
-  assert.deepEqual(resolutionOptions(3000).map(o => o.value), [2048, 3000]);
-  assert.deepEqual(resolutionOptions(8192).map(o => o.value), [2048, 4096, 8192]);
+  assert.deepEqual(resolutionOptions(1152), [{ label: '1K', value: 1024 }, { label: 'Original', value: 1152 }]);
+  assert.deepEqual(resolutionOptions(2048).map(o => o.label), ['1K', '2K']);
+  assert.deepEqual(resolutionOptions(3000).map(o => o.value), [1024, 2048, 3000]);
+  assert.deepEqual(resolutionOptions(8192).map(o => o.label), ['1K', '2K', '4K', '8K']);
   assert.deepEqual(resolutionOptions(610, [480, 720, 1024]).map(o => o.value), [480, 610]);
   assert.deepEqual(imageExportSize(poster, 8192), { width: 1152, height: 864, scale: 1 });
   assert.deepEqual(imageExportSize(photo(1153, 865), 4096), { width: 1153, height: 865, scale: 1 });
@@ -39,7 +40,7 @@ try {
   assert.equal(hasCutout({ ...poster, transparentBg: true }), false);
   const cropped = { ...photo(7865, 4321), crop: { x: .07, y: .02, w: .9, h: .83 } };
   for (const scene of [poster, cropped, cutout]) {
-    for (const cap of [2048, 4096, 8192]) {
+    for (const cap of [1024, 2048, 4096, 8192]) {
       const { width, height, scale } = imageExportSize(scene, cap);
       assert.equal(Math.max(width, height) <= cap, true);
       assert.deepEqual(getNativeExportDimensions(scene, scale), { width, height });
@@ -56,13 +57,14 @@ try {
   };
   const native = { width: 4096, height: 2304 };
   const full = await videoExportPlans(native, 30, 'mp4', 8192);
-  assert.deepEqual(full.map(p => [p.width, p.height]), [[1920, 1080], [3840, 2160]]);
-  assert.deepEqual(full.map(p => [p.config.width, p.config.height]), [[1920, 1080], [3840, 2160]]);
-  assert.deepEqual((await videoExportPlans(native, 60)).map(longestSide), [1920]);
-  assert.deepEqual((await videoExportPlans(getNativeExportDimensions(poster), 30)).map(longestSide), [1152]);
+  const supported = [[1024, 576], [1920, 1080], [2048, 1152], [3840, 2160]];
+  assert.deepEqual(full.map(p => [p.width, p.height]), supported);
+  assert.deepEqual(full.map(p => [p.config.width, p.config.height]), supported);
+  assert.deepEqual((await videoExportPlans(native, 60)).map(longestSide), [1024, 1920]);
+  assert.deepEqual((await videoExportPlans(getNativeExportDimensions(poster), 30)).map(longestSide), [1024, 1152]);
   assert.deepEqual((await videoExportPlans({ width: 35, height: 25 }, 30)).map(longestSide), [34]);
   assert.deepEqual(await videoExportPlans({ width: 1, height: 12 }, 30), []);
-  assert.deepEqual((await videoExportPlans({ width: 2304, height: 4096 }, 30)).map(p => p.width), [1080, 2160]);
+  assert.deepEqual((await videoExportPlans({ width: 2304, height: 4096 }, 30)).map(p => p.width), [576, 1080, 1152, 2160]);
   delete globalThis.VideoEncoder;
   delete globalThis.VideoFrame;
   assert.deepEqual(await videoExportPlans(native, 30), []);

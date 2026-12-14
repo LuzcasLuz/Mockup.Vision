@@ -13,7 +13,7 @@ const vite = await createServer({
 try {
   const load = name => vite.ssrLoadModule('/src/engine/' + name + '.ts');
   const { cleanSession, readProjectJson } = await load('privacy');
-  const { exportMockupProject, importMockupProject, scrubLegacyArchive } = await load('mockupArchive');
+  const { exportMockupArchive, exportMockupProject, importMockupProject, scrubLegacyArchive } = await load('mockupArchive');
   const { wasmEngine } = await load('wasm/client');
   const marker = randomUUID();
   const sensitive = { ['source' + 'Prompt']: marker, prompt: marker, apiKey: marker };
@@ -57,6 +57,7 @@ try {
   ] }];
   const progress = [];
   const exported = await exportMockupProject(project, { includeArtwork: true, onProgress: p => progress.push(p) });
+  assert.equal(exported.filename, 'Demo.mckp');
   safe(await exported.blob.arrayBuffer());
   assert.ok(progress.some(p => p > 0 && p < 50), 'Single-photo progress must start before packaging');
   assert.equal(progress.at(-1), 100);
@@ -65,10 +66,17 @@ try {
   decoded.length = 0;
   const pair = [project.scenes[0], { ...project.scenes[0], id: 'second' }];
   const sharedExport = await exportMockupProject({ ...project, scenes: pair }, { includeArtwork: true });
-  safe(await sharedExport.blob.arrayBuffer());
+  const archive = Buffer.from(await sharedExport.blob.arrayBuffer());
+  safe(archive);
+  assert.ok(archive.includes('"file":"images/1.mckp"') && archive.includes('"file":"images/2.mckp"'));
   assert.equal(decoded.length, 3, 'Two photos should share one sanitized copy of the artwork');
-  for (const f of readdirSync('public/examples').filter(file => file.endsWith('.mockup'))) {
-    const bytes = readFileSync('public/examples/' + f);
+  const single = await exportMockupArchive(pair[0], { includeArtwork: false, name: 'Demo.MCKP' });
+  assert.equal(single.filename, 'Demo.mckp');
+  const { examples } = await vite.ssrLoadModule('/src/examples.ts');
+  const assets = examples.flatMap(({ id }) => [id + '.mckp', id + '.webp']);
+  assert.deepEqual(readdirSync('public/examples').sort(), assets.sort(), 'Only bundled projects and their thumbnails belong in public/examples');
+  for (const { id } of examples) {
+    const bytes = readFileSync('public/examples/' + id + '.mckp');
     assert.ok(!/["'](?:\w*prompt|apiKey)["']\s*:/i.test(bytes.toString('latin1')));
   }
   const { requestAiConsent, useAiConsent, forgetAiConsent } = await vite.ssrLoadModule('/src/store/useAiConsent.ts');

@@ -40,10 +40,20 @@ try {
   const load = path => vite.ssrLoadModule('/src/engine/' + path + '.ts');
   const { testGeminiApiKey, ensureGeminiAccess, GeminiAccessError, allowUnverifiedVertexKey, generateNanoBananaImage,
     NANO_BANANA_MODEL, MapRejection, requestMap, upscaleNanoBananaAsync } = await load('gemini/client');
-  const { generateVariations, realizeMasterFromVariation } = await load('gemini/pipeline');
-  const { buildContactSheetPrompt, buildMasterRefinementPrompt, buildPrintableMaskPrompt } = await load('gemini/prompts');
+  const { buildSceneFromPhoto, generateVariations, prepareMaster } = await load('gemini/pipeline');
+  const { buildContactSheetPrompt, buildMasterRefinementPrompt, buildPrintableMaskPrompt, buildObjectCutoutMaskPrompt,
+    buildWhitePlatePrompt, buildBlackPlatePrompt, buildSurfaceNormalsPrompt, buildMetricDepthPrompt } = await load('gemini/prompts');
   const { wasmEngine } = await load('wasm/client');
   const name = 'models/' + NANO_BANANA_MODEL;
+
+  // Occupy the three map slots for one microtask. Cancel before decoding or making requests.
+  const queueUpdates = [];
+  const cancelled = await Promise.allSettled(Array.from({ length: 4 }, (_, i) => buildSceneFromPhoto({
+    apiKey, masterBlob: new Blob(), subject: 'phone', progressBase: 55, active: () => false,
+    onProgress: info => queueUpdates.push({ i, ...info }),
+  })));
+  assert.ok(cancelled.every(r => r.status === 'rejected' && r.reason.name === 'AbortError'));
+  assert.deepEqual(queueUpdates, [{ i: 3, percent: 55, label: 'Waiting for maps', subject: 'phone' }]);
 
   reply(404, { models: [] });
   await assert.rejects(ensureGeminiAccess(apiKey), e => e instanceof GeminiAccessError && e.kind === 'model');
@@ -127,12 +137,19 @@ try {
 
   const png='iVBORw0KGgo=';
   reply({steps:[{type:'model_output',content:[{type:'image',mime_type:'image/png',data:png}]}]});
-  assert.equal((await requestMap(apiKey,new Blob(['fixture']),'cutout',true)).type,'image/png');
+  const productPrompt = buildObjectCutoutMaskPrompt({ placements: [
+    { object: 1, product: 'phone', role: 'screen', point: [250, 700], corners: [[600,100],[800,100],[800,400],[600,400]] },
+  ] });
+  assert.match(productPrompt, /opaque product mask/);
+  assert.match(productPrompt, /all four margins/);
+  assert.match(productPrompt, /\[250,700\]/);
+  assert.match(productPrompt, /\[600,100\]/);
+  assert.equal((await requestMap(apiKey,new Blob(['fixture']),productPrompt)).type,'image/png');
   assert.equal(calls.length,1);
   assert.deepEqual(calls[0].headers, ['content-type', 'x-goog-api-key']);
   assert.equal(calls[0].body.store,false);
   assert.equal(calls[0].body.generation_config.thinking_level, 'medium');
-  assert.equal(calls[0].body.response_format.background,'transparent');
+  assert.equal(calls[0].body.response_format.background,undefined);
   assert.equal(calls[0].body.response_format.image_size,'2K');
   const maskPrompt = buildPrintableMaskPrompt({
     placements: [{ object: 1, product: 'phone', role: 'screen', description: 'left display', point: [215, 336] }],
@@ -142,7 +159,30 @@ try {
   assert.match(maskPrompt, /left display/);
   assert.match(maskPrompt, /front lens/);
   assert.doesNotMatch(maskPrompt, /100mm|150mm|case study|editorial flash/);
+  const unrelated = randomUUID();
+  const target = { surfacesDescription: unrelated, placements: [
+    { object: 1, material: 'fabric', shape: 'fold', description: unrelated, point: [260, 413] },
+  ] };
+  for (const prompt of [buildWhitePlatePrompt(target), buildBlackPlatePrompt(target)]) {
+    assert.ok(!prompt.includes(unrelated) && prompt.includes('[260,413]'));
+    assert.match(prompt, /unprinted/);
+    assert.match(prompt, /grain, weave/);
+    assert.match(prompt, /environmental reflections/);
+  }
+  assert.match(buildWhitePlatePrompt(target), /blank neutral white/);
+  assert.match(buildBlackPlatePrompt(target), /#000000/);
+  for (const geometry of [buildSurfaceNormalsPrompt(), buildMetricDepthPrompt()]) {
+    assert.match(geometry, /Ignore all artwork/);
+  }
   const reference = new Blob(['fixture'], { type: 'image/png' });
+  for (const size of ['1K', '2K']) {
+    reply({ steps: [{ type: 'model_output', content: [{ type: 'image', mime_type: 'image/png', data: png }] }] });
+    await requestMap(apiKey, reference, 'depth', false, size);
+    assert.equal(calls[0].body.response_format.image_size, size);
+    reply({ candidates: [{ content: { parts: [{ inlineData: { data: png, mimeType: 'image/png' } }] } }] });
+    await requestMap(apiKey, reference, maskPrompt, true, size, true);
+    assert.equal(calls[0].body.generationConfig.imageConfig.imageSize, size);
+  }
   reply({ steps: [{ type: 'model_output', content: [{ type: 'image', mime_type: 'image/png', data: png }] }] });
   assert.equal((await requestMap(apiKey, reference, maskPrompt, true, '4K')).type, 'image/png');
   assert.equal(calls.length, 1);
@@ -255,8 +295,51 @@ try {
   globalThis.fetch = normalFetch;
   globalThis.setTimeout = normalTimer;
   globalThis.clearTimeout = original.clearTimeout;
-  // The test's bitmaps encode dimensions and crop positions instead of pixels.
   globalThis.window = globalThis;
+
+  // A solid red ID map is valid for this face. No separate alpha POST.
+  const pixels = new Uint8Array(8 * 8 * 4);
+  for (let i = 0; i < pixels.length; i += 4) pixels[i] = pixels[i + 3] = 255;
+  globalThis.createImageBitmap = async () => ({ width: 8, height: 8, close() {} });
+  globalThis.OffscreenCanvas = class {
+    getContext() { return { drawImage() {}, getImageData: () => ({ data: pixels }) }; }
+    async convertToBlob() { return new Blob(['photo'], { type: 'image/png' }); }
+  };
+  const analysis = { material: 'metallic', placements: [{
+    object: 1, description: 'sign', shape: 'plane', corners: [[0,0],[1000,0],[1000,1000],[0,1000]],
+  }] };
+  const structure = { candidates: [{ content: { parts: [{ text: JSON.stringify(analysis) }] } }] };
+  const map = { outputs: [{ data: png, mime_type: 'image/png' }] };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  // Also simulate independent single-photo batches competing for the six slots.
+  for (const [batchSize, photos, limit] of [[1, 1, 4], [2, 1, 3], [3, 1, 2], [5, 1, 2], [1, 3, 6]]) {
+    const controller = new AbortController();
+    const plate = Promise.withResolvers(), remaining = Promise.withResolvers();
+    const passes = [];
+    reply(...Array(photos).fill(structure), ...Array(photos).fill(map), ...Array(photos).fill(plate.promise));
+    const processing = Promise.allSettled(Array.from({ length: photos }, () => buildSceneFromPhoto({
+      apiKey, batchSize, masterBlob: new Blob(), signal: controller.signal, onProgress,
+      onPass: kind => passes.push(kind),
+    })));
+    await tick();
+    assert.equal(calls.length, 3 * photos, 'Only the plate should follow surface validation');
+    assert.equal(calls.filter(c => c.body.input?.[1].text.includes('printable alpha mask')).length, 0);
+    assert.equal(calls.filter(c => c.body.input?.[1].text.includes('clean white plate')).length, photos);
+    reply(...Array(limit).fill(remaining.promise));
+    plate.resolve(map);
+    await tick();
+    assert.equal(calls.length, limit, 'Unexpected concurrent map count for batch size ' + batchSize);
+    assert.equal(passes.filter(k => k === 'white').length, photos);
+    assert.ok(!passes.includes('mask'), 'Mask should be built during local assembly');
+    controller.abort();
+    remaining.resolve(429);
+    const stopped = await processing;
+    assert.ok(stopped.every(r => r.status === 'rejected' && r.reason.name === 'AbortError'));
+    assert.equal(calls.length, limit, 'Cancelled jobs must not start queued requests');
+  }
+  console.log('Surface IDs without an alpha request, parallel map limits and cancellation passed.');
+
+  // The test's bitmaps encode dimensions and crop positions instead of pixels.
   globalThis.createImageBitmap = async blob => ({ ...JSON.parse(await blob.text()), close() {} });
   globalThis.OffscreenCanvas = class {
     constructor(width, height) { this.width = width; this.height = height; }
@@ -303,11 +386,21 @@ try {
   const withReference = sheet(customBrief, 1, true);
   assert.ok(withReference.includes(customBrief));
   assert.match(withReference, /exact identity, generation/);
+  assert.match(withReference, /Discard pixelation and compression artifacts/);
   assert.doesNotMatch(withReference, /100mm|150mm|latest commercially released/);
   const refinement = buildMasterRefinementPrompt();
-  assert.match(refinement, /exact crop, camera position, lens perspective/);
+  const restoration = buildMasterRefinementPrompt('upload');
+  for (const prompt of [refinement, restoration]) {
+    assert.match(prompt, /Recreate the supplied photograph at native output resolution/);
+    assert.match(prompt, /Reconstruct missing fine detail in focus/);
+    assert.match(prompt, /Never just enlarge, stretch, interpolate or sharpen/);
+    assert.match(prompt, /pixelation, jagged edges, compression blocks/);
+    assert.match(prompt, /exact crop, camera position, lens perspective/);
+    assert.doesNotMatch(prompt, /100mm|150mm|latest commercially released|4 columns/);
+  }
   assert.match(refinement, /blank neutral white/);
-  assert.doesNotMatch(refinement, /100mm|150mm|latest commercially released|4 columns/);
+  assert.match(restoration, /Preserve existing artwork, logos, lettering/);
+  assert.doesNotMatch(restoration, /blank neutral white|No print/);
   reply({ candidates: [{ content: { parts: [{ text: request.prompt }] } }] });
   await assert.rejects(generateNanoBananaImage(request), error => !error.message.includes(request.prompt));
   reply(403);
@@ -339,33 +432,73 @@ try {
       });
       assert.ok(crop.x >= rect.x && crop.y >= rect.y);
     }
-    const tileBlob = previews[5].blob;
-    reply(image(2048, 2048), image(4096, 4096));
-    const refinedFrames = [];
-    const result = await realizeMasterFromVariation({ ...request, tileBlob, aspectRatio, resolution: '4K',
-      onPreview: blob => refinedFrames.push(blob) });
-    assert.equal(calls.length, 2, 'Only refine and upscale the selected tile');
-    assert.equal(calls[0].body.contents[0].parts[1].text, refinement);
-    assert.ok(!JSON.stringify(calls).includes(request.prompt), 'Refinement must use only the preview');
-    assert.equal(calls[0].body.contents[0].parts[0].inlineData.data, btoa(await tileBlob.text()));
-    assert.equal(calls[0].body.generationConfig.imageConfig.aspectRatio, aspectRatio);
-    const refined = JSON.parse(atob(calls[1].body.contents[0].parts[0].inlineData.data));
-    assert.equal(refinedFrames.length, 1);
-    assert.deepEqual(JSON.parse(await refinedFrames[0].text()), refined);
-    assert.equal(refined.width * h, refined.height * w);
-    const master = JSON.parse(await result.text());
-    assert.equal(master.width * h, master.height * w);
+    const source = { kind: 'variation', blob: previews[5].blob, aspectRatio };
+    for (const [resolution, side] of [['1K', 1024], ['2K', 2048], ['4K', 4096]]) {
+      reply(image(side, side));
+      const frames = [];
+      const result = await prepareMaster({ ...request, source, resolution, onPreview: blob => frames.push(blob) });
+      assert.equal(calls.length, 1, 'Recreate the selected photo directly at the requested size');
+      const { contents, generationConfig } = calls[0].body;
+      assert.deepEqual(generationConfig.imageConfig, { imageSize: resolution, aspectRatio });
+      assert.equal(contents[0].parts[1].text, refinement);
+      assert.ok(!JSON.stringify(calls).includes(request.prompt), 'Refinement must use only the preview');
+      assert.equal(contents[0].parts[0].inlineData.data, btoa(await source.blob.text()));
+      assert.deepEqual(frames, [result]);
+      const master = JSON.parse(await result.text());
+      assert.equal(master.width * h, master.height * w);
+      assert.ok(Math.max(master.width, master.height) <= side);
+    }
   }
-  const tileBlob = new Blob([atob(dimensions(320, 180))]);
-  const resume = () => realizeMasterFromVariation({ ...request, tileBlob, aspectRatio: '16:9', resolution: '8K' });
-  reply(image(2048, 1152), queued, 503, 503, 429, 503);
-  await assert.rejects(resume(), /resume/);
-  assert.deepEqual(delays, [4000, 8000, 16000, 32000]);
+  const upload = (width, height) => ({
+    kind: 'upload', blob: new File([JSON.stringify({ width, height, metadata: secret })], 'photo.jpg'),
+  });
+  for (const [resolution, side] of [['1K', 1024], ['2K', 2048], ['4K', 4096]]) {
+    reply(image(side, side));
+    const result = await prepareMaster({ ...request, source: upload(317, 511), resolution });
+    assert.equal(calls.length, 1);
+    const { contents, generationConfig } = calls[0].body;
+    assert.deepEqual(generationConfig.imageConfig, { imageSize: resolution });
+    assert.equal(contents[0].parts[1].text, restoration);
+    const input = JSON.parse(atob(contents[0].parts[0].inlineData.data));
+    assert.deepEqual(input, { width: 317, height: 511, x: 0, y: 0 }, 'Send native pixels without metadata');
+    const master = JSON.parse(await result.text());
+    assert.equal(master.width, Math.round(side * 317 / 511));
+    assert.equal(master.height, side);
+  }
+  reply();
+  for (const [resolution, side] of [['1K', 1024], ['2K', 2048], ['4K', 4096], ['8K', 8192]]) {
+    const source = upload(side, side / 2);
+    assert.equal(await prepareMaster({ ...request, source, resolution }), source.blob);
+    const larger = upload(side * 2, side);
+    const output = await prepareMaster({ ...request, source: larger, resolution });
+    if (side <= 2048) assert.equal(JSON.parse(await output.text()).width, side);
+    else assert.equal(output, larger.blob);
+  }
+  assert.equal(calls.length, 0, 'Sufficient resolution should never trigger regeneration');
   reply(complete);
-  await Promise.all([resume(), resume()]);
-  assert.deepEqual(calls.map(c => [c.method, c.path]), [['GET', '/v1beta/interactions/job-8k']]);
+  await prepareMaster({ ...request, source: upload(5760, 3240), resolution: '8K' });
+  assert.equal(calls.length, 1, 'Preserve existing high-resolution detail');
+  assert.deepEqual(JSON.parse(atob(calls[0].body.input[0].data)), { width: 5760, height: 3240, x: 0, y: 0 });
+
+  for (const source of [upload(320, 180), {
+    kind: 'variation', blob: new Blob([atob(dimensions(320, 180))]), aspectRatio: '16:9',
+  }]) {
+    const resume = () => prepareMaster({ ...request, source, resolution: '8K' });
+    reply(image(4096, 2304), queued, 503, 503, 429, 503);
+    await assert.rejects(resume(), /resume/);
+    assert.equal(calls[0].body.generationConfig.imageConfig.imageSize, '4K');
+    assert.equal(calls[0].body.contents[0].parts[1].text, source.kind === 'upload' ? restoration : refinement);
+    assert.equal(calls[1].body.input[0].data, dimensions(4096, 2304), 'Only upscale the recreated photo');
+    assert.deepEqual(delays, [4000, 8000, 16000, 32000]);
+    reply(complete);
+    await Promise.all([resume(), resume()]);
+    assert.deepEqual(calls.map(c => [c.method, c.path]), [['GET', '/v1beta/interactions/job-8k']]);
+  }
+  reply(429);
+  await assert.rejects(prepareMaster({ ...request, source: upload(320, 180), resolution: '8K' }), /429/);
+  assert.equal(calls.length, 1, 'Never silently upscale a failed reconstruction');
   assert.equal(replies.length, 0);
-  console.log('Gemini metadata checks, resumable 8K polling, 16 previews and six aspect ratios passed.');
+  console.log('Gemini metadata, photo reconstruction, resumable 8K polling, 16 previews and six aspect ratios passed.');
 } finally {
   Object.assign(globalThis, original);
   delete globalThis.window;

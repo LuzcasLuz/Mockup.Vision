@@ -50,6 +50,7 @@ export async function exportEditableProject(project: MockupProject, options: Omi
   }) : undefined;
   return exportMockupProject(project, {
     name: scene.name, includeArtwork, previewPngBlob,
+    staticBitmapsByElementId: options.staticBitmapsByElementId,
     onProgress: p => onProgress?.(previewShare + (100 - previewShare) * p / 100),
   });
 }

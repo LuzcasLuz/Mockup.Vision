@@ -5,20 +5,26 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { encodeZip } from './zip.mjs';
 
-const { files, examples } = JSON.parse(fs.readFileSync('scripts/release-files.json', 'utf8'));
+const { files, examples, githubOnly = [] } = JSON.parse(fs.readFileSync('scripts/release-files.json', 'utf8'));
 const approved = new Set(files);
 if (approved.size !== files.length || files.some(name =>
   !/^[\w./-]+$/.test(name) || name.split('/').some(part =>
     !part || part === '.' || part === '..' || /^(?:private|output|node_modules|dist|target|\.git|\.vercel|\.env.*|\.npmrc|\.playwright-cli)$/i.test(part)
-  ) || /\.(?:key|pem|p12|pfx|har|zip|mckp|mckup|local|log)$/i.test(name)
+  ) || /\.(?:key|pem|p12|pfx|har|zip|mockup|mckup|local|log)$/i.test(name)
+  || (/\.mckp$/i.test(name) && !/^public\/examples\/[\w-]+\.mckp$/.test(name))
 )) throw new Error('Unsafe or duplicate release path.');
 
 // Use only in the public checkout, after staging. A ZIP build has no Git metadata.
 if (process.argv.includes('--check-git')) {
   const tracked = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean);
-  if (tracked.length !== approved.size || tracked.some(name => !approved.has(name))) {
+  // Review the illustrated README in Git without shipping its media in source.zip.
+  const reviewed = new Set([...files, ...githubOnly]);
+  if (reviewed.size !== files.length + githubOnly.length ||
+      githubOnly.some(name => name !== 'README.md' && !/^docs\/media\/[\w-]+\.(gif|jpg|mp4)$/.test(name)) ||
+      tracked.length !== reviewed.size || tracked.some(name => !reviewed.has(name))) {
     throw new Error('The Git index differs from the reviewed release list.');
   }
+  for (const name of githubOnly) readEntry(name);
 }
 const validateTree = dir => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

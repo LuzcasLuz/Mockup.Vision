@@ -1,5 +1,5 @@
 import { getActiveSceneViewRect } from '../cutoutUtils';
-import type { MockupScene, MockupSurface } from '../../types/mockup';
+import { RESOLUTION_PIXELS, type MockupScene, type MockupSurface } from '../../types/mockup';
 
 export type Dimensions = { width: number; height: number };
 export type VideoExportFormat = 'mp4' | 'webm';
@@ -36,15 +36,16 @@ export function imageExportSize(scene: MockupScene, limit: number) {
 }
 
 /** A maximum above the native size must never imply an upscale. */
-export function resolutionOptions(nativeSide: number, caps = [2048, 4096, 8192]) {
+export function resolutionOptions(nativeSide: number, caps: number[] = Object.values(RESOLUTION_PIXELS)) {
   const options = [];
   for (const value of caps) {
-    if (value >= nativeSide) {
+    if (value > nativeSide) {
       options.push({ value: nativeSide, label: 'Original' });
       break;
     }
-    const label = value % 1024 === 0 && value >= 2048 ? `${value / 1024}K` : `${value} px`;
+    const label = value % 1024 === 0 && value >= 1024 ? `${value / 1024}K` : `${value} px`;
     options.push({ value, label });
+    if (value === nativeSide) break;
   }
   return options;
 }
@@ -67,7 +68,7 @@ export async function videoExportPlans(
 ): Promise<VideoExportPlan[]> {
   if (Math.min(native.width, native.height, maxDimension) < 2) return [];
   const largest = evenSize(Math.min(maxDimension, longestSide(native), format === 'mp4' ? 3840 : Infinity));
-  const limits = largest > 1920 ? [1920, largest] : [largest];
+  const limits = [...[1024, 1920, 2048].filter(limit => limit < largest), largest];
   const sizes = limits.map(limit => {
     const scale = limit / longestSide(native);
     return { width: evenSize(native.width * scale), height: evenSize(native.height * scale) };

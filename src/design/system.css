@@ -132,17 +132,131 @@
   overflow-y: auto;
 }
 .home-actions > * { flex-shrink: 0; }
-.home-examples { margin-top: var(--ui-space-6); }
-.home-examples > div button {
-  width: var(--ui-control-trigger);
-  height: var(--ui-control-trigger);
+@media (width >= 768px) {
+  .home-actions { padding-top: min(var(--ui-layout-home-top), max(var(--ui-space-6), 100dvh - 4 * var(--ui-type-display-size) - var(--ui-space-12))); }
 }
-@media (width < 960px) {
-  .home-examples > div button { width: var(--ui-control-icon); height: var(--ui-control-icon); }
-  .home-examples { margin-top: var(--ui-space-5); }
+.home-tools {
+  --home-icon: var(--ui-control-trigger);
+  right: var(--ui-layout-wordmark-left);
+  gap: var(--ui-space-3);
+  transform-origin: bottom left;
+}
+.home-tool {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--home-icon);
+  height: var(--home-icon);
+  border-radius: 50%;
+  background: rgb(255 255 255 / 10%);
+  color: rgb(255 255 255 / 85%);
+  cursor: pointer;
+}
+@media (width < 768px) {
+  .home-tools {
+    --home-icon: var(--ui-control-icon);
+    inset: auto var(--ui-layout-mobile-gutter) var(--ui-layout-mobile-gutter);
+    gap: var(--ui-space-2);
+  }
+}
+/* Anchor the cards to the icons. Only the trigger or the unfolded cards take clicks. */
+.home-examples {
+  container-type: inline-size;
+  position: relative;
+  flex: 1;
+  height: var(--home-icon);
+  pointer-events: none;
+}
+.example-trigger, .example-cards {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: var(--home-icon);
+}
+.example-trigger, .example-card {
+  aspect-ratio: 1;
+  border-radius: 20%;
+  cursor: pointer;
+  color: white;
+}
+.example-trigger { z-index: 4; }
+.example-trigger:enabled, .home-examples[data-expanded="true"] .example-card { pointer-events: auto; }
+.example-trigger::after {
+  content: attr(aria-label);
+  position: absolute;
+  bottom: calc(100% + var(--ui-space-3));
+  left: 50%;
+  padding: var(--ui-space-2) var(--ui-space-3);
+  background: var(--ui-color-track);
+  border-radius: var(--ui-radius-pill);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, var(--ui-space-1));
+}
+.example-cards { display: grid; }
+.example-card {
+  position: relative;
+  min-width: 0;
+  width: 100%;
+}
+.example-photo {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  background: var(--ui-color-track);
+}
+.example-card[data-id="posters"] { z-index: 1; }
+.example-card[data-id="building"] { z-index: 2; }
+.example-card[data-id="tablet"] { z-index: 3; }
+.home-examples[data-expanded="false"] {
+  --spread: 6%;
+  --tilt: 8deg;
+  --lift: 0%;
+  .example-card { grid-area: 1 / 1; }
+  .example-photo { transform: scale(.72); }
+  [data-id="posters"] .example-photo { transform: translate(calc(-1 * var(--spread)), var(--lift)) rotate(calc(-1 * var(--tilt))) scale(.87); }
+  [data-id="building"] .example-photo { transform: translate(0, 3%) rotate(-2deg) scale(.89); }
+  [data-id="tablet"] .example-photo { transform: translate(var(--spread), var(--lift)) rotate(var(--tilt)) scale(.87); }
+}
+.home-examples[data-expanded="true"] .example-cards {
+  --gap: clamp(var(--ui-space-1), 1.5cqw, var(--ui-space-3));
+  --row-width: calc(7 * var(--example-size, 2 * var(--ui-control-trigger)) + 6 * var(--gap));
+  width: 100%;
+  max-width: var(--row-width);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: var(--gap);
+}
+/* Wrap before the photos would become smaller than the stack. */
+@container (width < 430px) {
+  .home-examples[data-expanded="true"] .example-cards {
+    grid-template-columns: repeat(var(--example-columns, 4), minmax(0, 1fr));
+    max-width: min(var(--row-width), var(--example-grid-limit, clamp(280px, 100dvh - 160px, 400px)));
+  }
 }
 @media (width >= 768px) {
-  .home-actions { padding-top: min(var(--ui-layout-home-top), max(var(--ui-space-6), 100dvh - 4 * var(--ui-type-display-size) - 160px)); }
+  .home-rail .ui-type-brand { font-size: min(var(--ui-type-brand-size), max(96px, 100dvh - 220px)); }
+}
+.example-trigger:enabled:focus-visible::after { opacity: 1; transform: translate(-50%, 0); }
+.example-trigger:focus-visible, .example-card:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  .home-tool:hover { background: rgb(255 255 255 / 18%); }
+  .example-trigger:enabled:hover::after { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .example-photo { transition: transform var(--ui-motion-enter) var(--ease-out); }
+  .example-trigger::after { transition: opacity var(--ui-motion-tap) var(--ease-out), transform var(--ui-motion-tap) var(--ease-out); }
+  @media (hover: hover) and (pointer: fine) {
+    .home-examples[data-expanded="false"]:has(.example-trigger:enabled:hover) { --spread: 14%; --tilt: 14deg; --lift: -7%; }
+    .home-examples[data-expanded="true"] .example-card:enabled:hover .example-photo { transform: translateY(-4%) scale(1.03); }
+  }
+  .example-trigger:enabled:active + .example-cards .example-card .example-photo,
+  .home-examples[data-expanded="true"] .example-card:enabled:active .example-photo {
+    transform: scale(.93);
+    transition-duration: var(--ui-motion-tap);
+  }
 }
 @media (width >= 768px) {
   .studio-art {
@@ -189,6 +303,23 @@
 .ui-type-brand { font-size: var(--ui-type-brand-size); line-height: var(--ui-type-brand-leading); letter-spacing: var(--ui-type-brand-tracking); }
 .ui-type-handle { font-size: var(--ui-type-handle-size); line-height: var(--ui-type-handle-leading); letter-spacing: var(--ui-type-handle-tracking); }
 .ui-type-brand-mobile { font-size: var(--ui-type-brand-mobile-size); line-height: var(--ui-type-brand-mobile-leading); letter-spacing: var(--ui-type-brand-mobile-tracking); }
+
+.progress-title { display: block; container-type: inline-size; }
+.progress-lines { display: block; white-space: nowrap; font-size: min(1em, 12cqi); }
+@media (width >= 768px) and (height < 550px) {
+  .progress-title { font-size: var(--ui-type-choice-size); line-height: var(--ui-type-choice-leading); }
+}
+.progress-dots { margin-inline-start: .055em; letter-spacing: .035em; }
+.progress-dots > span { opacity: .8; }
+@keyframes progress-dot {
+  0%, 58%, 100% { opacity: .8; }
+  24% { opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .progress-dots[data-paused="false"] > span { animation: progress-dot 1.5s ease-in-out infinite; }
+  .progress-dots > span:nth-child(2) { animation-delay: .22s; }
+  .progress-dots > span:nth-child(3) { animation-delay: .44s; }
+}
 
 /* The stack stays above the moving divider, even when previews fill the rail. */
 .progress-stack {
@@ -360,7 +491,7 @@
   justify-content: space-between;
   padding: var(--ui-space-4);
   color: white;
-  background: rgb(0 0 0 / 40%);
+  background: linear-gradient(rgb(0 0 0 / 65%) 35%, rgb(0 0 0 / 45%) 75%);
   backdrop-filter: blur(var(--ui-space-4));
   -webkit-backdrop-filter: blur(var(--ui-space-4));
   pointer-events: none;
@@ -411,6 +542,36 @@
   .studio-tools .ui-pill[data-tip]:last-child::after { right: 0; translate: none; }
 }
 
+.gemini-consent { --ui-panel-padding: var(--ui-space-8); }
+.api-key-sheet {
+  --ui-panel-padding: clamp(var(--ui-space-5), 6%, var(--ui-space-8));
+  container-type: inline-size;
+}
+.api-key-links {
+  margin-inline-start: auto;
+  gap: var(--ui-space-3);
+  color: var(--ui-color-soft);
+}
+@container (width < 200px) {
+  .api-key-links, .api-key-entry { gap: var(--ui-space-1); }
+}
+.api-key-links a {
+  display: flex;
+  justify-content: center;
+  min-width: var(--ui-control-icon);
+  min-height: var(--ui-control-icon);
+}
+.api-key-links a:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: var(--ui-space-1);
+}
+.api-key-links a:is(:focus-visible, :active) { color: var(--ui-color-accent); }
+@media (hover: hover) and (pointer: fine) {
+  .api-key-links a:hover { color: var(--ui-color-accent); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .api-key-links a { transition: color var(--ui-motion-tap) var(--ease-out); }
+}
 .api-key-entry { container-type: inline-size; }
 .api-key-entry .ui-field.api-key-input {
   flex: 1;

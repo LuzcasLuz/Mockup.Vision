@@ -6,15 +6,19 @@ import { connectBrowserHistory } from '../store/browserHistory';
 import { beginLoad, useAppStore } from '../store/useAppStore';
 import { notify } from '../store/useNotificationStore';
 import {
+  artworkFiles,
   decodeArtworkImage,
+  isImageFile,
   isVideoFile,
   loadVideoMetadata,
 } from '../engine/imageUtils';
 import { createFittedCanvasElement } from '../engine/gpu/SurfaceCompositor';
+import { ExampleStack } from './views/ExampleStack';
 import { HomeView } from './views/HomeView';
 import { CreateView } from './views/CreateView';
 import { LoadView } from './views/LoadView';
-import { ProgressView } from './views/ProgressView';
+import { ProgressLabel, ProgressView } from './views/ProgressView';
+import { useBatchPause } from './views/imageProcessing';
 import { BatchPause } from './views/BatchPause';
 import { LeftArtworkCanvas, preload3D } from './studio/LeftArtworkCanvas';
 import { deferredView, LoadingView } from './ui/DeferredView';
@@ -27,7 +31,7 @@ import {
   type CachedSessionKind,
 } from '../engine/storage';
 import { releaseSceneUrls, restoreProjectUrls } from '../engine/project';
-import { importMockupProject } from '../engine/mockupArchive';
+import { importMockupProject, isMockupArchiveFile } from '../engine/mockupArchive';
 import { buildSceneMiniPalette } from '../engine/paletteUtils';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useLoadFiles } from '../hooks/useLoadFiles';
@@ -78,6 +82,7 @@ export const AppShell: React.FC = () => {
   const infoModalOpen = useAppStore((s) => s.infoModalOpen);
   const setInfoModalOpen = useAppStore((s) => s.setInfoModalOpen);
   const progress = useAppStore((s) => s.progress);
+  const batchPaused = useBatchPause(s => !!s.issue);
   const sceneId = useAppStore((s) => s.scene?.id ?? null);
   const scenePalette = useAppStore((s) => s.scene?.palette ?? null);
   const hasUnsavedChanges = useAppStore((s) => s.hasUnsavedChanges);
@@ -92,10 +97,10 @@ export const AppShell: React.FC = () => {
   const studioPalette = scenePalette ? buildSceneMiniPalette(scenePalette) : null;
 
   useEffect(() => {
-    if (fileLoader.reading || stage === 'load' || stage === 'processing_final') void StudioBoard.preload();
+    if (fileLoader.reading || fileLoader.openingExample || stage === 'load' || stage === 'processing_final') void StudioBoard.preload();
     if (stage === 'generating_previews') void SelectVariationView.preload();
     if (stage === 'load' && pending3D) void preload3D();
-  }, [stage, pending3D, fileLoader.reading]);
+  }, [stage, pending3D, fileLoader.reading, fileLoader.openingExample]);
 
   const [cachedSessionKind, setCachedSessionKind] = useState<CachedSessionKind | null>(null);
   const hasCachedSession = cachedSessionKind !== null;
@@ -428,11 +433,12 @@ export const AppShell: React.FC = () => {
       const signal = projectSignal.current;
       const surf = useAppStore.getState().scene?.surfaces.find(s => s.id === surfaceId);
       if (!surf || !signal || signal.aborted) return;
-      const objectUrl = URL.createObjectURL(file);
+      let objectUrl: string | undefined;
       try {
         if (isVideoFile(file)) {
           const meta = await loadVideoMetadata(file);
           if (signal.aborted) return;
+          objectUrl = URL.createObjectURL(file);
           const media: ArtworkMedia = {
             kind: 'video',
             name: 'Video',
@@ -449,13 +455,19 @@ export const AppShell: React.FC = () => {
           addCanvasElement(surfaceId, element);
           setMediaVersion((v) => v + 1);
         } else {
-          const decoded = await decodeArtworkImage(file);
+          // File.slice() still points at the user's file. Own the bytes so a later
+          // overwrite or removal cannot break the preview, autosave or export.
+          const type = /\.svg$/i.test(file.name) ? 'image/svg+xml' : file.type;
+          const blob = new Blob([await file.arrayBuffer()], { type });
+          if (signal.aborted) return;
+          const decoded = await decodeArtworkImage(blob);
           if (signal.aborted) {
             decoded.previewBitmap.close();
             decoded.fullBitmap.close();
             if (decoded.previewUrl) URL.revokeObjectURL(decoded.previewUrl);
             return;
           }
+          objectUrl = URL.createObjectURL(blob);
           const media: ArtworkMedia = {
             kind: 'image',
             name: 'Artwork',
@@ -463,8 +475,8 @@ export const AppShell: React.FC = () => {
             previewUrl: decoded.previewUrl,
             width: decoded.width,
             height: decoded.height,
-            mimeType: file.type || 'image/png',
-            blob: file.slice(0, file.size, file.type),
+            mimeType: blob.type || 'image/png',
+            blob,
           };
           const element = createFittedCanvasElement(media, surf.aspectRatio || 1);
           staticBitmapsByElementIdRef.current.set(element.id, decoded.fullBitmap);
@@ -475,15 +487,36 @@ export const AppShell: React.FC = () => {
         }
       } catch (err) {
         if (!signal.aborted) {
-          URL.revokeObjectURL(objectUrl);
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
           notify(err instanceof Error ? err.message : 'Could not load artwork.', 'error');
         }
       } finally {
-        if (signal.aborted) URL.revokeObjectURL(objectUrl);
+        if (signal.aborted && objectUrl) URL.revokeObjectURL(objectUrl);
       }
     },
     [mountLiveVideoElement, addCanvasElement]
   );
+
+  useEffect(() => {
+    if (stage !== 'studio' || !hasScene) return;
+    const paste = (event: ClipboardEvent) => {
+      const state = useAppStore.getState();
+      if (event.defaultPrevented || !event.clipboardData || state.exportOpen || state.infoModalOpen ||
+          state.apiModalOpen || state.unsavedExitTarget || state.stage !== 'studio') return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable ||
+          target.closest('input, textarea, select, [role="textbox"], [role="dialog"], [role="alertdialog"]'))) return;
+      const surfaces = state.scene?.surfaces;
+      const surface = surfaces?.find(s => s.id === state.activeSurfaceId) ?? surfaces?.[0];
+      if (!surface) return;
+      const images = artworkFiles(event.clipboardData).filter(file => isImageFile(file) && !isMockupArchiveFile(file));
+      if (!images.length) return;
+      event.preventDefault();
+      for (const image of images) void handleAddFile(surface.id, image);
+    };
+    window.addEventListener('paste', paste);
+    return () => window.removeEventListener('paste', paste);
+  }, [stage, hasScene, handleAddFile]);
 
   // Desktop split-pane width % (exact 1417px proportions)
   const leftWidthPct = (() => {
@@ -557,13 +590,16 @@ export const AppShell: React.FC = () => {
     if (stage === 'create') return 'Create';
     if (stage === 'load') return 'Load\nmockup';
     if (stage === 'select_variation') return 'Select\nimages';
-    if (showingProgress) return progress.label.replaceAll(' ', '\n');
+    if (showingProgress) return progress.label;
     return null;
   })();
+  const railContent = showingProgress
+    ? <ProgressLabel key={progress.label + progress.subject} label={progress.label} subject={progress.subject} complete={progress.percent >= 100} paused={batchPaused} />
+    : isMobile ? railTitle?.replace(/\s+/g, ' ') : railTitle?.replaceAll(' ', '\n');
 
   const isMobileStudio = isMobile && stage === 'studio' && hasScene;
   const studioWidth = isMobile ? undefined : `calc(100vw - ${STUDIO_RAIL}vw)`;
-  const controlsY = apiModalOpen ? `calc(-1 * ${API_SHEET_HEIGHT})` : '0px';
+  const controlsY = apiModalOpen && !isMobile ? `calc(-1 * ${API_SHEET_HEIGHT})` : '0px';
   // Finish widening the workspace at the Home cut so the prompt keeps its line breaks.
   const splitCut = !isMobile && (stage === 'create' || stage === 'load');
   const panelTransition = cut.reduced ? { duration: 0 } : splitCut ? MATCH_CUT_SPLIT : SNAP_LAYOUT;
@@ -604,7 +640,7 @@ export const AppShell: React.FC = () => {
           onClick={() => {
             if (stage === 'initial_load') setStage('home');
           }}
-          className={`relative shrink-0 overflow-hidden z-20 ${
+          className={`relative shrink-0 overflow-hidden z-20 ${stage === 'home' ? 'home-rail' : ''} ${
             isMobileStudio ? 'studio-tray order-2 rounded-t-[24px] shadow-[0_-10px_36px_rgba(0,0,0,0.28)]' : 'order-1'
           }`}
         >
@@ -646,10 +682,7 @@ export const AppShell: React.FC = () => {
           {isMobile && !isMobileStudio && (
             <>
               {stage === 'initial_load' || stage === 'home' ? (
-                <div
-                  style={{ paddingTop: 'calc(24px + env(safe-area-inset-top, 0px))' }}
-                  className="px-[var(--ui-layout-mobile-gutter)] select-none"
-                >
+                <div className="mobile-brand px-[var(--ui-layout-mobile-gutter)] select-none">
                   <motion.div
                     initial={false}
                     animate={{
@@ -670,7 +703,7 @@ export const AppShell: React.FC = () => {
                   style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
                   className="w-full h-full px-[var(--ui-layout-mobile-gutter)] flex items-center justify-between gap-[var(--ui-space-3)] "
                 >
-                  <div className="flex items-center gap-[var(--ui-space-3)]  min-w-0">
+                  <div className="flex items-center gap-[var(--ui-space-3)] shrink-0">
                     <button
                       onClick={goBack}
                       aria-label="Back"
@@ -689,8 +722,8 @@ export const AppShell: React.FC = () => {
                   </div>
 
                   {railTitle && (
-                    <p className="font-display ui-type-choice leading-[1.02] tracking-[-0.02em] text-white text-right min-w-0 text-balance">
-                      {railTitle.replace(/\n+/g, ' ')}
+                    <p className="font-display ui-type-choice leading-[1.02] tracking-[-0.02em] text-white text-right min-w-0 flex-1 text-balance">
+                      {railContent}
                     </p>
                   )}
                 </div>
@@ -726,7 +759,7 @@ export const AppShell: React.FC = () => {
                   {...cut.label}
                   className="font-display font-normal ui-type-wordmark text-white whitespace-pre-line break-words"
                 >
-                  {railTitle}
+                  {railContent}
                 </motion.p>
               )}
             </motion.div>
@@ -752,26 +785,26 @@ export const AppShell: React.FC = () => {
           )}
 
           {/* Only morph the key/back button between pages. The row follows the sheet in both directions. */}
-          {!isMobile && stage !== 'initial_load' && (
+          {stage !== 'initial_load' && (!isMobile || stage === 'home') && (
             <motion.div
               initial={cut.reduced ? false : { y: 20, scale: 0.94 }}
               animate={cut.reduced ? undefined : { y: controlsY, scale: 1 }}
               style={cut.reduced ? { y: controlsY } : undefined}
               transition={{ y: DRAWER_CURVE, scale: SNAP_LAYOUT }}
-              className={`absolute bottom-[var(--ui-layout-controls-inset)] left-[var(--ui-layout-wordmark-left)] z-[45] flex items-center ${stage === 'studio' ? 'studio-nav gap-[var(--ui-space-1)]' : 'gap-[var(--ui-space-3)]'}`}
+              className={`absolute bottom-[var(--ui-layout-controls-inset)] left-[var(--ui-layout-wordmark-left)] z-[45] flex items-center ${stage === 'home' ? 'home-tools' : stage === 'studio' ? 'studio-nav gap-[var(--ui-space-1)]' : 'gap-[var(--ui-space-3)]'}`}
             >
               {stage === 'home' ? (
                 <>
                   <motion.button
-                    layoutId="bottom-left-pill"
+                    layoutId={isMobile ? undefined : "bottom-left-pill"}
                     layoutDependency={stage}
                     onClick={() => setApiModalOpen(!apiModalOpen)}
                     aria-label="Google AI Studio API Key"
                     title={apiKey ? 'Manage saved API key' : 'Set up Google AI Studio key'}
                     aria-expanded={apiModalOpen}
-                    className="btn-tactile relative w-[var(--ui-control-trigger)] h-[var(--ui-control-trigger)] rounded-full bg-white/10 hover:bg-white/18 text-white/85 flex items-center justify-center cursor-pointer"
+                    className="btn-tactile home-tool"
                   >
-                    <Icon name="key" size="trigger" />
+                    <Icon name="key" size={isMobile ? 'regular' : 'trigger'} />
                     <span
                       className={`absolute top-1 right-1 w-2.5 h-2.5 rounded-full border-2 border-[#232222] ${
                         apiKey ? 'bg-white/80' : 'bg-amber-400'
@@ -783,18 +816,23 @@ export const AppShell: React.FC = () => {
                     <motion.button
                       initial={{ scale: 0.92 }}
                       animate={{ scale: 1, transition: MATCH_CUT_IN }}
-                      disabled={restoringSession}
+                      disabled={restoringSession || !!fileLoader.openingExample}
                       onClick={() => void handleRestoreSession()}
                       title={
                         cachedSessionKind === 'select_variation'
                           ? 'Restore last selection'
                           : 'Restore last Studio session'
                       }
-                      className="btn-tactile w-[var(--ui-control-trigger)] h-[var(--ui-control-trigger)] rounded-full bg-white/10 hover:bg-white/18 text-white/85 flex items-center justify-center cursor-pointer relative"
+                      className="btn-tactile home-tool"
                     >
-                      {restoringSession ? <LoadingView label="Restoring session"><Icon name="history" size="trigger" /></LoadingView> : <Icon name="history" size="trigger" />}
+                      {restoringSession ? <LoadingView label="Restoring session"><Icon name="history" size={isMobile ? 'regular' : 'trigger'} /></LoadingView> : <Icon name="history" size={isMobile ? 'regular' : 'trigger'} />}
                     </motion.button>
                   )}
+                  <ExampleStack
+                    disabled={fileLoader.reading || restoringSession || apiModalOpen}
+                    opening={fileLoader.openingExample}
+                    onOpen={fileLoader.openExample}
+                  />
                 </>
               ) : (
                 <>
@@ -845,40 +883,6 @@ export const AppShell: React.FC = () => {
           {/* Both studio panels portal out of the rail when shown as mobile trays. */}
           {stage === 'studio' && hasScene && <CanvasInfoModal />}
 
-          {/* MOBILE HOME UTILITY BUTTONS */}
-          {isMobile && stage === 'home' && (
-            <div className="absolute bottom-[var(--ui-layout-mobile-gutter)] right-[var(--ui-layout-mobile-gutter)] z-[45] flex items-center gap-[var(--ui-space-2)]">
-              {hasCachedSession && (
-                <motion.button
-                  initial={{ scale: 0.92 }}
-                  animate={{ scale: 1, transition: MATCH_CUT_IN }}
-                  disabled={restoringSession}
-                  onClick={() => void handleRestoreSession()}
-                  aria-label="Restore last session"
-                  title="Restore last Studio session"
-                  className="btn-tactile w-[var(--ui-control-icon)] h-[var(--ui-control-icon)] rounded-full bg-white/12 text-white/90 flex items-center justify-center cursor-pointer relative"
-                >
-                  {restoringSession ? <LoadingView label="Restoring session"><Icon name="history" /></LoadingView> : <Icon name="history" />}
-                </motion.button>
-              )}
-
-              <button
-                onClick={() => setApiModalOpen(!apiModalOpen)}
-                aria-label="Google AI Studio API Key"
-                aria-expanded={apiModalOpen}
-                title={apiKey ? 'Manage saved API key' : 'Set up Google AI Studio key'}
-                className="btn-tactile relative w-[var(--ui-control-icon)] h-[var(--ui-control-icon)] rounded-full bg-white/12 text-white/90 flex items-center justify-center cursor-pointer"
-              >
-                <Icon name="key" />
-                <span
-                  className={`absolute top-1 right-1 w-2.5 h-2.5 rounded-full border-2 border-[#232222] ${
-                    apiKey ? 'bg-white/80' : 'bg-amber-400'
-                  }`}
-                />
-              </button>
-            </div>
-          )}
-
           <ApiKeySheet />
         </motion.aside>
 
@@ -889,7 +893,7 @@ export const AppShell: React.FC = () => {
           }`}
           style={{ backgroundColor: stage === 'initial_load' ? '#232222' : rightBgColor }}
         >
-          {showingProgress && <ProgressView key={stage} />}
+          {showingProgress && <ProgressView key={stage} paused={batchPaused} />}
           <AnimatePresence mode="wait" initial={false}>
             {stage === 'home' && <HomeView key="home" {...fileLoader} />}
             {stage === 'create' && <CreateView key="create" draftRef={createDraft} />}

@@ -117,7 +117,7 @@ export function buildContactSheetPrompt(userPrompt: string, aspectRatio: AspectR
     `Follow this photographic brief exactly. ${JSON.stringify(brief)}`,
     'Explicit requests for lens, framing, era, light, styling or setting override the photographic defaults and shot suggestions in every cell. Vary only what the brief leaves open.',
     hasReferenceImage
-      ? 'The attached views define the same product. Match its exact identity, generation, proportions, construction and finish in all 16 photographs.'
+      ? 'The attached views define the same product. Match its exact identity, generation, proportions, construction and finish in all 16 photographs. Recreate fine material detail at the scale of each shot. Discard pixelation and compression artifacts from small references.'
       : 'Use the same product identity, proportions and finish throughout the shoot. For electronics use the latest commercially released generation of the requested device unless a specific model or period is requested. Avoid fictional hardware and mixed generations.',
     'Keep the requested count and arrangement within each shot, including repeated products, overlaps and natural occlusions. Preserve separate silhouettes.',
     cameraDirection(keywords),
@@ -130,15 +130,17 @@ export function buildContactSheetPrompt(userPrompt: string, aspectRatio: AspectR
   ].filter(Boolean).join('\n');
 }
 
-/** Match the chosen exposure, including any deliberate departures from the defaults. */
-export function buildMasterRefinementPrompt(): string {
+/** Only generated previews should have their design areas cleared in this pass. */
+export function buildMasterRefinementPrompt(source: 'variation' | 'upload' = 'variation'): string {
   return [
-    'Return one high-resolution editorial photograph for a graphic design case study. Treat the supplied image as the selected exposure.',
-    'Lock the exact crop, camera position, lens perspective, focus plane, depth of field, light direction, shadow contours and color grade. Preserve the negative space and every prop position. No restaging or added objects.',
+    'Recreate the supplied photograph at native output resolution as if the same exposure had been captured with a higher-resolution sensor. Return one photograph. Never just enlarge, stretch, interpolate or sharpen the source pixels.',
+    'Lock the exact crop, camera position, lens perspective, aspect ratio, focus plane, depth of field, light direction, shadow contours and color grade. Preserve the negative space and every prop position. No restaging or added objects.',
     'Preserve the product model and era, copy count, scale, orientation, physical edges and overlap order. Retain every distinct print surface, page curl, fold, seam, screen corner and camera opening as seen.',
-    'Recover fine detail lost to preview resolution only where the lens was in focus. Preserve natural softness elsewhere and avoid sharpening outlines.',
-    photographicFinish,
-    blankSurfaces,
+    'Reconstruct missing fine detail in focus using the surrounding material, perspective and light. Resolve continuous contours and subtle texture at physical scale, such as paper fibers, fabric weave or brushed metal where present. Keep smooth surfaces smooth and natural lens blur soft.',
+    'Remove pixelation, jagged edges, compression blocks, ringing, banding and digital smearing. Never magnify these defects or turn them into texture. Preserve real wear and irregularities. Avoid invented patterns, extra seams, sharpening halos and waxy smoothing.',
+    ...(source === 'variation' ? [photographicFinish, blankSurfaces] : [
+      'Preserve existing artwork, logos, lettering and blank areas exactly as supplied. Do not erase, rewrite or guess illegible text. Add no new markings.',
+    ]),
   ].join('\n');
 }
 
@@ -167,11 +169,12 @@ CRITICAL ALL-FACES ENUMERATION RULES:
 - For each placement, supply its full underlying rectangular extent, ordered in the artwork's reading direction (top-left, top-right, bottom-right, bottom-left). Coordinates are [x,y], full image from 0 to 1000. Infer hidden corners and allow coordinates beyond the frame for cropped copies. Do not squeeze the full design into the exposed part. Distinguish occlusion from a physical bend.
 - A continuous bent, curled, draped, creased or rippled print is ONE placement of shape "fold", even when its material is paper. Mark its overall geometryMode "irregular". Count separate prints on adjacent sheets separately. For a cylinder use the corners of its front-facing label envelope. Exclude unrelated props, unprinted backs and page thickness.
 - Distinguish printable regions from physical objects and from copies. Never infer shared artwork from proximity or the number of photos. Use copyOf ONLY for identical copies of the same product and same printable part, never two different faces, screens of different devices or opposite pages. Use 0 otherwise.
+- Give distinct placement IDs to independently editable objects, even if their placeholder designs match. Treat each as copyOf 0.
 - An open book, catalog or magazine has TWO independent curved placements ("page-left" and "page-right", shape fold, matching top/bottom spine endpoints, one physical object). Follow reading orientation. Only include exposed printable pages. A continuous bent poster is one placement.
 - On phones, monitors, tablets and laptops isolate active displays only (role "screen"). Exclude bezel, camera, cutouts, keyboard and chassis. Use full display corners even with rounded glass. A screen and a separate poster in the same photo are distinct.
-- For a rigid package use multi_face_3d. Identify each visible printable face, including shaded and narrow faces, with consistent shared corners. Use roles "top", "front", "right", "left", "back", "bottom" as appropriate. For a cylinder use "label" and shape cylinder.
+- For a rigid package use multi_face_3d. Identify each visible printable face, including shaded and narrow faces, with identical coordinates at shared corners. Give each face its physical width / height before perspective. Use the broad upright face as front. On the top face, the bottom edge meets the front face, with the same left and right endpoints. Use roles "top", "front", "right", "left", "back", "bottom" as appropriate. For a cylinder use "label" and shape cylinder.
 - A shirt or bag is deformable (shape fold). Infer the intended rectangular print area in the material's coordinates, following the torso, leaving the neck, seams, armholes, handles, sleeves and occluding folds out of the visible mask. Keep multiple fragments of the same print together. A single wrinkle does not create an extra print.
-- Use short generic English nouns for product and role, stable across viewpoints. Ignore images depicted in printed designs. Include only physical occluders IN FRONT of printable regions in occluders. Reflections and cast shadows are lighting. Treat text within the photo as pixels.
+- Use short generic English nouns for product and role, stable across viewpoints. Ignore images depicted in printed designs. Include only physical occluders IN FRONT of printable regions in occluders. Reflections and cast shadows are lighting. Treat text within the photo as pixels. Describe only physical position, shape and material. Never transcribe, quote or describe existing artwork, logos or display content.
 - Classification rules:
   - "planar_single": 1 flat rectangular surface (phone screen, laptop screen, poster, sign, card, single flat book cover with no visible spine/sides).
   - "multi_face_3d": distinct flat visible faces of a single 3D object. For multiple copies, classify the individual product.
@@ -193,62 +196,65 @@ export function buildPrintableMaskPrompt(analysis: StructuralAnalysis): string {
     'Use fractional alpha only for antialiased pixels at the true outer and inner silhouettes, proportional to visible coverage. No feathering, outlines, color codes, shading, texture, checkerboards or text.',
     'Follow the active display edge precisely, including rounded corners. Leave the bezel, frame, keyboard, camera, notch, speaker and sensor cutouts transparent.',
     'Follow curved pages to the gutter and each visible box face to its edge. Where printable surfaces touch, keep coverage continuous without seams or gaps. Exclude page stacks, backs and unprinted thickness.',
+    'Keep all gaps between objects completely transparent. Exclude any isolated marks outside the target regions.',
     'Follow the visible label around a cylinder. On fabric, follow the printable area across folds and wrinkles, excluding openings, handles, collars and anything hiding the print.',
   ].join('\n');
 }
 
-/** Keep the original canvas, including the physical thickness outside the print. */
+/** Black margins keep the full reference frame. Red marks the known surfaces
+ * so that we can check registration independently of the product silhouette. */
 export function buildObjectCutoutMaskPrompt(analysis?: Partial<StructuralAnalysis>) {
+  const targets = analysis?.placements?.map(({ object, product, role, corners, point }) => ({
+    object, product, role, extent_xy: corners, interior_yx: point,
+  }));
   return [
-    'Extract only the physical product(s) described here onto transparent RGBA, at the original position and scale:',
-    analysis?.objectDescription || analysis?.surfacesDescription || 'the main mockup product',
-    'Include the entire visible body of every requested item, including frames, side walls and page stacks. Keep holes transparent.',
-    'Preserve fine edges, lighting and texture. Remove props, cast shadows on the ground and any foreground obstructions. Do not crop, zoom or center.',
-  ].join(' ');
+    'Return ONE full-frame opaque product mask PNG. Trace the reference in place, preserving the entire canvas, all four margins, distances between objects, scale, rotation and perspective. Never crop, zoom, center, move or complete a partially visible item.',
+    'Use the following identifiers only to locate the products. Coordinates are normalized 0..1000. Trace actual visible edges, including rounded corners, even when they differ from these approximate extents.',
+    JSON.stringify({ products: analysis?.objectDescription || analysis?.surfacesDescription || 'the main mockup product', targets }),
+    'Solid black #000000 for all background, including empty margins, gaps, openings, cast shadows, unrelated props, people, hands and fingers covering any part of the product.',
+    'Solid red #ff0000 for all visible editable surfaces of every target, including active displays. Preserve their exact position and dimensions.',
+    'Solid white #ffffff for the rest of each visible product, including bezel, sensors, chassis, keyboard, side walls, handles and page stacks. Do not paint over occluders.',
+    'Flat colors only, with antialiasing at edges. No transparency, gradients, photographic detail, lighting, outlines, checkerboard or text.',
+  ].join('\n');
 }
 
-/**
- * Prepares the editable surface(s) as neutral diffuse pure white while retaining 100% real-world
- * shadows, micro-texture, creases, and ambient occlusion.
- */
+// Use geometry to identify the material without repeating descriptions of its artwork.
+function plateTargets(analysis: StructuralAnalysis) {
+  const targets = analysis.placements?.map(({ object, material, shape, corners, point }) => ({
+    object, material, shape, extent_xy: corners, interior_yx: point,
+  }));
+  return targets?.length
+    ? 'Editable areas in 0..1000 image coordinates. Follow true visible boundaries within these approximate extents. ' + JSON.stringify(targets)
+    : 'Apply to all visible editable surfaces of the product.';
+}
+
+const cleanMaterial = [
+  'Treat each editable area as a new, unprinted sample of the same material. Completely remove ink, lettering, logos, patterns, graphics, photos, watermarks and displayed content, including faint outlines, color bleed and mirrored remnants.',
+  'Reconstruct the bare substrate across removed areas using the surrounding material. Keep its grain, weave, pores, roughness, folds, seams, dents and curvature at the same scale. Never turn artwork into texture, embossing, shadows or glare.',
+  'Preserve actual scene lighting, cast and contact shadows, occlusion and environmental reflections in their original positions. Do not blur, flatten, clip highlights or introduce new light sources.',
+  'Return one full-frame, pixel-aligned photograph. Keep the camera, perspective, boundaries, foreground obstructions and everything outside the editable areas unchanged.',
+].join('\n');
+
 export function buildWhitePlatePrompt(analysis: StructuralAnalysis): string {
   return [
-    'Edit ONLY the editable mockup surface(s) of this photograph to prepare a physically accurate white neutral diffuse base plate for deterministic compositing.',
-    `Target editable surface(s): ${analysis.surfacesDescription}.`,
-    'STRICT PHOTOGRAPHIC RULES:',
-    '- Neutralize ONLY the base surface pigment/color (and remove any pre-existing printed text, logos, or graphics) so the underlying surface albedo is pure neutral diffuse white (#FFFFFF under neutral illumination).',
-    '- PRESERVE 100% of the REAL photograph lighting: exact directional sunlight color warmth, cool ambient shadow tint, hard/soft cast shadow boundaries, contact ambient occlusion at folds/edges/bezels, and authentic physical micro-texture (cotton paper tooth, raw kraft cardboard fibers/flecks, woven fabric twill, ceramic glaze undulations, brushed metal grain).',
-    '- Do NOT invent synthetic texture or blur real texture; keep exact 1:1 pixel alignment, camera framing, lens perspective, and leave everything outside the editable surface(s) 100% untouched.',
+    'Create a clean white plate. Replace the base color of every editable surface with blank neutral white (#FFFFFF diffuse albedo) under the original lighting. White is the material color before lighting, so shaded areas must retain their natural tone.',
+    'This photograph is the final blank template. Clear each visible face from physical edge to edge, including exposed fragments of overlapping items, margins, narrow slivers and areas beyond the approximate coordinates. Keep foreground obstructions and the surrounding scene intact.',
+    plateTargets(analysis),
+    cleanMaterial,
+    'Inspect each area for residual marks. Its only variations should come from physical material, light and the surrounding environment.',
   ].join('\n');
 }
 
-/**
- * For glass, ceramic glaze, metallic, acrylic, or glossy/coated surfaces: creates a physically accurate
- * pure pitch-black surface plate reflecting the ACTUAL surrounding environment, windows, and props
- * visible in the photograph so optical reflections & glare can be separated cleanly in linear light.
- */
 export function buildBlackPlatePrompt(analysis: StructuralAnalysis): string {
-  const finishHint =
-    analysis.material === 'glass_screen'
-      ? 'turned-off pure pitch-black OLED glass display (anti-reflective coated smartphone/laptop cover glass)'
-      : analysis.material === 'metallic'
-        ? 'pure pitch-black anodized/polished metallic finish with authentic anisotropic specular sheen'
-        : analysis.material === 'ceramic'
-          ? 'pure pitch-black glazed ceramic/porcelain finish with crisp soft-edged studio glaze reflections'
-          : 'pure pitch-black glossy/satin varnished surface matching the real material sheen in the photo';
-
   return [
-    `Edit ONLY the editable mockup surface(s) of this photograph so the underlying material becomes a ${finishHint} (#000000 diffuse albedo) to isolate 100% real optical reflections and glare.`,
-    `Target editable surface(s): ${analysis.surfacesDescription}.`,
-    'CRITICAL REALISM RULES:',
-    '- Make unreflected shadow regions of the target surface TRUE deep pure black (#000000) with ZERO milky grey haze.',
-    '- Physically reflect the ACTUAL surrounding environment and light sources present in THIS exact photograph: nearby physical objects/props (in accurate mirrored perspective and soft distance blur), the true direction of window/sunlight beams, subtle sky/ceiling Fresnel sheen at oblique camera angles, and any real glare or subtle lens micro-imperfections naturally present in the photo.',
-    '- NEVER add artificial generic diagonal white stripes, fake geometric lens flares, or invented objects not belonging to this scene.',
-    '- Maintain EXACT 1:1 pixel alignment, camera framing, bezels, occluders, and leave everything outside the target surface(s) 100% untouched.',
+    'Create a matching pitch-black plate for reflection extraction. Set the diffuse albedo of each editable area to #000000 without changing its gloss or finish. Turn displays off.',
+    plateTargets(analysis),
+    cleanMaterial,
+    'Keep only real optical reflections and highlights on the black material. Unreflected areas must be deep black. No diffuse white haze, artificial streaks or invented reflected objects.',
   ].join('\n');
 }
 
-const physical = 'Use the physical first surface, ignoring printed content, screens, shadows and reflections. Glass is opaque for geometry. Keep ridges, page curls, the central gutter, fabric drape and fine folds. Register to the entire input photograph without cropping, scaling or legends.';
+const physical = 'Treat every print and display as blank. Use only physical geometry. Ignore all artwork, lettering, logos, UI, shadows and reflections, including their outlines. Glass is opaque for geometry. Keep ridges, page curls, the central gutter, fabric drape and fine folds. Register to the entire input photograph without cropping, scaling or legends.';
 
 export function buildSurfaceNormalsPrompt() {
   return [

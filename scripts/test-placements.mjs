@@ -44,10 +44,153 @@ try {
     await load('gemini/placementGeometry');
   const { MAX_PLACEMENTS, GRID, meshAtlas, placementIndex, warpUv, unwarpUv } = await load('placements');
   const { artworkProjection, photoView } = await load('mockupProjection');
+  {
+    // A checkerboard taller and wider than a bottle label crosses both silhouettes.
+    const { projectSelection } = await vite.ssrLoadModule('/src/components/studio/ProjectedSelection.tsx');
+    const width = 1000, height = 1200;
+    const labels = new Uint8Array(width * height), normals = new Uint8Array(width * height * 4);
+    for (let x = 205; x <= 792; x++) {
+      const t = (x - 498) / 294, z = Math.sqrt(1 - t * t);
+      const top = Math.round(292 + 56 * z);
+      for (let y = top; y < top + 568; y++) {
+        labels[y * width + x] = 1;
+        normals.set([128 + Math.round(126 * t), 128, 128 + Math.floor(126 * z), 255], 4 * (y * width + x));
+      }
+    }
+    const patch = {
+      hint: { object: 1, shape: 'cylinder' },
+      h: [.64, 0, .18, 0, .48, .24, 0, 0, 1],
+      invH: [1 / .64, 0, -.18 / .64, 0, 1 / .48, -.24 / .48, 0, 0, 1],
+      corners: [{ x: .18, y: .24 }, { x: .82, y: .24 }, { x: .82, y: .72 }, { x: .18, y: .72 }],
+    };
+    const bottle = buildPlacementSurface({ labels, patches: [patch] }, width, height, normals);
+    const view = photoView(width, height, [0, 0, 1, 1], 0);
+    const compositing = { displacementStrength: 1, wrapOffsetU: 0, wrapSpan: 1 };
+    const proj = artworkProjection({ layers: {}, compositing }, bottle, view);
+    assert.equal(proj.shape, 'cylinder');
+    for (const v of [-.3, 1.25]) {
+      for (let i = 0; i <= 16; i++) {
+        const u = -.06 + 1.32 * i / 16;
+        const p = proj.project(u, v), pick = proj.toUV(view.toMaster(p.x, p.y));
+        assert.ok(Math.hypot(pick.x - u, pick.y - v) < .001, 'Inverse failed at ' + [u, v]);
+      }
+    }
+    const art = { x: .6, y: .475, width: 1.32, height: 1.55, rotation: 0 };
+    assert.equal(projectSelection(art, proj.aspect, proj.project).outline, undefined);
+    for (const rotation of [0, 12]) {
+      const { corners, mids, outline } = projectSelection({ ...art, rotation }, proj.aspect, proj.project, {}, proj.shape);
+      const steps = outline.length / 4;
+      for (const [i, a] of corners.entries()) {
+        const b = corners[(i + 1) % 4], mid = outline[i * steps + steps / 2];
+        assert.ok(Math.hypot(mid.x - mids[i].x, mid.y - mids[i].y) < 1e-6);
+        for (let j = i * steps; j < (i + 1) * steps; j++) {
+          const p = outline[j], q = outline[(j + 1) % outline.length];
+          assert.ok((q.x - p.x) * (b.x - a.x) + (q.y - p.y) * (b.y - a.y) > 0, 'Selection doubles back');
+        }
+      }
+    }
+  }
   const { shareArtwork } = await load('project');
-  const { decodeRegions, colors, readPrintMask, readSavedRegionMask } = await load('gemini/segmentation');
-  const { depthCoordinate, decodeDepth, decodeNormals } = await load('gemini/perception');
+  const { decodeRegions, colors, readPrintMask, readSavedRegionMask, UnassignedMaskArea } = await load('gemini/segmentation');
+  const { depthCoordinate, decodeDepth, decodeNormals, readObjectMask } = await load('gemini/perception');
+  {
+    // A rotated, off-center display inside an enlarged phone. Both masks have
+    // the same canvas aspect and the bad silhouette covers the ENTIRE display.
+    const w = 120, h = 150, labels = new Uint8Array(w * h);
+    const grid = { labels, w, h };
+    const phone = { placements: [{ product: 'phone' }] };
+    function product(scale, legacy = false, bodyScale = scale) {
+      const pixels = new Uint8Array(4 * w * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const u = .8 * (x - 78) + .6 * (y - 56);
+        const v = .8 * (y - 56) - .6 * (x - 78);
+        const inside = s => Math.abs(u) < 10 * s && Math.abs(v) < 20 * s;
+        if (inside(1)) labels[i] = 1;
+        const body = inside(1.15 * bodyScale);
+        pixels.set([body ? 255 : 0, body && !inside(scale) ? 255 : 0,
+          body && !inside(scale) ? 255 : 0, legacy && !body ? 0 : 255], 4 * i);
+      }
+      return pixels;
+    }
+    const good = product(1);
+    const alpha = readObjectMask(good, w, h, grid, 'product', phone);
+    assert.ok(alpha[56 * w + 78] && !alpha[0]);
+    assert.deepEqual(alpha, readObjectMask(product(1, true), w, h, grid, 'alpha', phone));
+    assert.throws(() => readObjectMask(product(2.3), w, h, grid, 'product'), /align/);
+    assert.throws(() => readObjectMask(product(1, false, 2), w, h, grid, 'product', phone), /too large/);
+    assert.throws(() => readObjectMask(product(2.3, true), w, h, grid, 'alpha', phone), /too large/);
+    assert.doesNotThrow(() => readObjectMask(product(1, false, 2), w, h, grid, 'product',
+      { placements: [{ product: 'laptop' }] }));
+    assert.throws(() => readObjectMask(good, h, w, grid, 'product'), /framing/);
+    // A small neighbor must not disappear even if global overlap exceeds 95%.
+    for (let y = 5; y < 10; y++) for (let x = 2; x < 7; x++) labels[y * w + x] = 2;
+    assert.throws(() => readObjectMask(good, w, h, grid, 'product'), /align/);
+    labels.forEach((id, i) => { if (id === 2) good[4 * i] = 255; });
+    good[4 * (6 * w + 1)] = 96;
+    const pair = readObjectMask(good, w, h, grid, 'product', phone);
+    assert.equal(pair[6 * w + 1], 96);
+    assert.equal(pair[6 * w + 4], 255);
+    assert.equal(pair[6 * w + 20], 0);
+  }
   const { pageLayout, computeFlatNet } = await load('flatNet');
+  {
+    const { PerspectiveCamera, Vector3 } = await import('three');
+    const { calibrateBox, fitBox, turnUv } = await load('three/boxGeometry');
+    const { createFittedCanvasElement } = await load('gpu/SurfaceCompositor');
+    for (const [width, height, depth, sign, turn, noise] of [
+      [3, 1, 2, 1, 0, 0],
+      [1, 3, 1.5, -1, 1, 0],
+      [6, 1, 4, 1, 3, 0],
+      [3, 1, 2, -1, 2, 1.5],
+    ]) {
+      const W = sign === 1 ? 1600 : 1000, H = 1200;
+      const camera = new PerspectiveCamera(42, W/H, .1, 80);
+      camera.position.set(sign*6, 5, 9);
+      camera.lookAt(.5, -.2, 0);
+      camera.rotateZ(.08);
+      camera.updateMatrixWorld(true);
+      const faces = [[2,6,7,3], [3,7,5,1], sign > 0 ? [7,6,4,5] : [2,3,1,0]];
+      const media = { width: 180, height: 120 };
+      const boards = faces.map((vertices, i) => {
+        const corners = vertices.map((vertex, j) => {
+          const p = new Vector3((vertex & 4 ? .5 : -.5)*width, (vertex & 2 ? .5 : -.5)*height,
+            (vertex & 1 ? .5 : -.5)*depth).project(camera);
+          return { x: .5 + p.x/2 + noise*Math.cos(i+j)/W, y: .5 - p.y/2 + noise*Math.sin(i-j)/H };
+        });
+        if (!i) for (let j = 0; j < turn; j++) corners.unshift(corners.pop());
+        return { id: i+1, aspectRatio: 1, corners, originalCorners: corners,
+          role: ['top','front', sign > 0 ? 'right' : 'left'][i], elements: [createFittedCanvasElement(media, 1)] };
+      });
+      const fit = fitBox(boards, W, H);
+      assert.ok(fit.measured);
+      assert.deepEqual(fit.turns, [turn,0,0]);
+      const near = (actual, expected) => assert.ok(Math.abs(actual/expected-1) < (noise ? .05 : .001),
+        'Expected ' + expected + ', got ' + actual);
+      near(fit.width/fit.height, width/height);
+      near(fit.depth/fit.height, depth/height);
+      const calibrated = calibrateBox(boards, W, H);
+      const net = computeFlatNet(calibrated, W, H);
+      const [front, top, side] = net.faces;
+      near(front.width/front.height, width/height);
+      near(top.width/top.height, width/depth);
+      near(side.width/side.height, depth/height);
+      assert.equal(side.x === 0, sign === -1);
+      for (const board of calibrated) {
+        const el = board.elements[0];
+        near(el.width*board.aspectRatio/el.height, 1.5);
+        assert.deepEqual(turnUv(...turnUv(.25, .75, board.boxTurn), -board.boxTurn), [.25, .75]);
+      }
+      const shared = shareArtwork({ surfaces: calibrated }, { surfaces: boards });
+      assert.deepEqual(shared.surfaces.map(b => b.aspectRatio), calibrated.map(b => b.aspectRatio));
+      assert.deepEqual(shared.surfaces.map(b => b.elements), calibrated.map(b => b.elements));
+      assert.deepEqual(calibrateBox(calibrated, W, H), calibrated);
+      const edited = calibrated.map(s => ({ ...s, corners: s.corners.map(p => ({ x: p.x+.02, y: p.y-.01 })) }));
+      assert.deepEqual(fitBox(edited, W, H), fit);
+      assert.equal(fitBox(boards.slice(0, 2), W, H).measured, false);
+      assert.equal(fitBox(boards.map(b => ({ ...b, originalCorners: [] })), W, H).measured, false);
+    }
+  }
   const patch = (object, product, role, copyOf = 0) => ({
     object,
     product,
@@ -128,6 +271,20 @@ try {
   const missingCamera = native.slice();
   blocked.forEach((v, i) => { if (v) missingCamera[i * 4 + 3] = 255; });
   assert.throws(() => readPrintMask(missingCamera, aiIds, blocked, 16, 2), /obstruction/);
+  for (const value of [1, 96, 255]) {
+    const speck = native.slice();
+    speck[3] = value;
+    const cleaned = readPrintMask(speck, aiIds, blocked, 16, 2);
+    assert.deepEqual(cleaned, mapped);
+    assert.equal(speck[3], value);
+  }
+  const detached = native.slice();
+  detached[3] = detached[7] = 255;
+  assert.throws(() => readPrintMask(detached, aiIds, blocked, 16, 2), UnassignedMaskArea);
+  const missingFace = native.slice();
+  aiIds.forEach((id, i) => { if (id === 2) missingFace[i * 4 + 3] = 0; });
+  assert.throws(() => readPrintMask(missingFace, aiIds, blocked, 16, 2),
+    e => !(e instanceof UnassignedMaskArea) && /does not match/.test(e.message));
   const rgbOnly = Uint8Array.of(0,0,0,255, 95,0,0,255, 255,0,0,255, 255,192,192,255, 255,255,255,255);
   assert.deepEqual([...readSavedRegionMask(rgbOnly, new Uint8Array(5), 1).alpha], [0,95,255,63,0]);
 

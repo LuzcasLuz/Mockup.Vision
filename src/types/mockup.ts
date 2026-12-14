@@ -10,7 +10,10 @@ export type AppStage =
 
 export type AspectRatioOption = '4:3' | '3:4' | '1:1' | '4:5' | '16:9' | '9:16';
 
-export type TargetResolution = '4K' | '8K';
+export const RESOLUTION_PIXELS = { '1K': 1024, '2K': 2048, '4K': 4096, '8K': 8192 } as const;
+export type TargetResolution = keyof typeof RESOLUTION_PIXELS;
+export const TARGET_RESOLUTIONS = Object.keys(RESOLUTION_PIXELS) as TargetResolution[];
+export type MapResolution = Exclude<TargetResolution, '8K'>;
 
 export type GeometryMode = 'planar_single' | 'multi_face_3d' | 'cylindrical' | 'irregular';
 
@@ -108,12 +111,14 @@ export interface MockupSurface {
   originalCorners?: [Point2D, Point2D, Point2D, Point2D];
   /** Physical estimated aspect ratio (width / height) for the Left flat editor */
   aspectRatio: number;
+  /** Clockwise quarter turns from box UV to artwork UV. */
+  boxTurn?: number;
   /** Optional 3D camera-space average normal for multi-face 3D proxy mesh */
   normal3D?: [number, number, number];
   planarity?: number;
   /** Row-major 3x3 inverse homography (screen UV -> artwork UV) */
   invHomography: number[];
-  /** Legacy transform kept for .mockup v1 compatibility */
+  /** Surface transform in the version 1 scene manifest. */
   transform: SurfaceTransform;
   /** Ordered elements on this surface (bottom -> top) */
   elements: CanvasElement[];
@@ -150,7 +155,10 @@ export interface CropState {
 export const MAP_KEYS = ['regions', 'cutout', 'normals', 'depth', 'white', 'black', 'mask'] as const;
 export type MapKey = typeof MAP_KEYS[number];
 export interface Perception {
-  /** Older scenes can opt into the saved AI segmentation instead of their legacy matte. */
+  resolution?: TargetResolution;
+  /** The stored master already has a clean substrate under the artwork. */
+  template?: 'white' | 'neutral';
+  /** Coverage derived locally from Surface IDs or from a dedicated AI mask. */
   maskSource?: 'regions' | 'mask';
   version: 1;
   analysis: import('../engine/gemini/prompts').StructuralAnalysis;
@@ -172,7 +180,7 @@ export interface MockupScene {
   crop: CropState;
   /** When true, strips the background using Gemini's isolated object cutout, scales/centers the hero object, and exports tightly-trimmed transparent PNGs */
   transparentBg?: boolean;
-  /** Binary / image layer blobs for WebGPU/WebGL2 + .mockup export */
+  /** Binary / image layer blobs for WebGPU/WebGL2 + .mckp export */
   layers: {
     perception?: Perception;
     occlusionBlob?: Blob;
@@ -212,6 +220,7 @@ export interface MockupScene {
 }
 
 export interface VariationTile {
+  subject?: import('../engine/progressSubject').ProgressSubject;
   id: number;
   blob: Blob;
   url: string;
@@ -233,6 +242,7 @@ export interface ReferenceImage {
 }
 
 export interface ProgressInfo {
+  subject?: import('../engine/progressSubject').ProgressSubject;
   percent: number;
   label: string;
   detail?: string;

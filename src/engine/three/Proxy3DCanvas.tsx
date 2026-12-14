@@ -1,3 +1,5 @@
+import { boxSlot, fitBox, turnUv } from './boxGeometry';
+import { renderSurfaceElementsToCanvas } from '../gpu/SurfaceCompositor';
 import { transformCanvasElement, artworkAt, type ElementHandle, type CanvasPoint, type SnapGuides } from '../canvasInteraction';
 import { ProjectedSelection, projectSelection, type ProjectedSelectionGeometry } from '../../components/studio/ProjectedSelection';
 import { designTokens } from '../../design/tokens';
@@ -6,11 +8,13 @@ import * as THREE from 'three';
 import { motion } from 'motion/react';
 import { useAppStore } from '../../store/useAppStore';
 import { useFileDragState } from '../../hooks/useFileDragState';
-import { isImageFile, isVideoFile } from '../imageUtils';
+import { artworkFiles, isArtworkDrag } from '../imageUtils';
 import { SNAP_MAGNET } from '../../components/motionConfig';
 import type { MockupSurface } from '../../types/mockup';
 
 interface Proxy3DCanvasProps {
+  imageWidth: number;
+  imageHeight: number;
   onUnavailable: () => void;
   surfaces: MockupSurface[];
   activeSurfaceId: number;
@@ -149,70 +153,14 @@ const GRAPHIC_FACE_FRAG = /* glsl */ `
   }
 `;
 
-function estimateMatchedCameraPos(surfaces: MockupSurface[]): THREE.Vector3 {
-  const sTop = surfaces[0];
-  const sLeft = surfaces[1];
-  const sRight = surfaces[2];
-
-  if (!sTop || !sLeft || !sRight) {
-    return new THREE.Vector3(3.85, 2.45, 2.15);
+function drawGraphicCheckerboard(ctx: CanvasRenderingContext2D, width: number, height: number) {
+  const cell = Math.max(width, height) / 40;
+  ctx.fillStyle = '#efefef';
+  for (let row = 0; row * cell < height; row++) {
+    for (let col = row % 2; col * cell < width; col += 2) ctx.fillRect(col * cell, row * cell, cell, cell);
   }
-
-  const spanX = (s: MockupSurface) => {
-    const xs = s.corners.map((c) => c.x);
-    return Math.max(...xs) - Math.min(...xs);
-  };
-  const spanY = (s: MockupSurface) => {
-    const ys = s.corners.map((c) => c.y);
-    return Math.max(...ys) - Math.min(...ys);
-  };
-
-  const leftW = Math.max(0.04, spanX(sLeft));
-  const rightW = Math.max(0.04, spanX(sRight));
-  const topH = Math.max(0.04, spanY(sTop));
-  const frontH = Math.max(0.08, (spanY(sLeft) + spanY(sRight)) * 0.5);
-
-  const yaw = Math.atan2(rightW, leftW);
-  const pitch = Math.max(0.28, Math.min(0.88, Math.atan2(topH * 1.05, frontH)));
-
-  const radius = 5.75;
-  const horiz = radius * Math.cos(pitch);
-  const cx = horiz * Math.sin(yaw);
-  const cz = horiz * Math.cos(yaw);
-  const cy = radius * Math.sin(pitch);
-
-  return new THREE.Vector3(cx, cy, cz);
-}
-
-function estimateBoxDimensions(surfaces: MockupSurface[]): [number, number, number] {
-  const sLeft = surfaces[1];
-  const sRight = surfaces[2];
-  if (!sLeft || !sRight) return [1.78, 1.78, 1.78];
-
-  // Right face (+X) spans Z width and Y height; Left face (+Z) spans X width and Y height
-  const ratioX = Math.max(0.68, Math.min(1.42, sLeft.aspectRatio || 1));
-  const ratioZ = Math.max(0.68, Math.min(1.42, sRight.aspectRatio || 1));
-  const maxDim = Math.max(ratioX, ratioZ, 1);
-  const base = 1.82 / maxDim;
-  return [ratioX * base, 1.0 * base, ratioZ * base];
-}
-
-function drawGraphicCheckerboard(
-  ctx: CanvasRenderingContext2D,
-  size: number,
-  cell = 32
-): void {
-  // Ultra-clean refined editorial PNG checkerboard so the graphic 3D shading planes take center stage
-  ctx.fillStyle = '#f8f8f7';
-  ctx.fillRect(0, 0, size, size);
-  ctx.fillStyle = '#ecebe9';
-  for (let y = 0; y < size; y += cell) {
-    for (let x = 0; x < size; x += cell) {
-      if (((x / cell + y / cell) & 1) === 1) {
-        ctx.fillRect(x, y, cell, cell);
-      }
-    }
-  }
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
 }
 
 function toShadowTintColor(hex: string | undefined): THREE.Color {
@@ -234,6 +182,8 @@ function toEdgeInkColor(hex: string | undefined): THREE.Color {
 
 export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
   onUnavailable,
+  imageWidth,
+  imageHeight,
   surfaces,
   activeSurfaceId,
   mediaByElementId,
@@ -284,6 +234,8 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
     invalidate.current?.();
   }, [surfaces, activeSurfaceId, mediaVersion, accentColor, shadowColor, edgeColor, editMode, dragOverFaceId]);
 
+  const geometryKey = JSON.stringify([imageWidth, imageHeight,
+    surfaces.map(s => [s.role, s.originalCorners ?? s.corners, s.aspectRatio])]);
   const raycastFaceRef = useRef<((clientX: number, clientY: number) => number | null) | null>(null);
 
   useEffect(() => {
@@ -312,14 +264,9 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
     renderer.domElement.style.touchAction = 'none';
     renderer.domElement.setAttribute('aria-label', '3D artwork canvas');
 
-    const faceSlotToSurfaceIdx: Record<number, number> = {
-      2: 0, // Top (+Y) -> 01
-      4: 1, // Left-Front (+Z) -> 02
-      0: 2, // Right-Front (+X) -> 03
-      1: 3, // Back-Left (-X)
-      5: 2, // Back-Right (-Z)
-      3: 0, // Bottom (-Y)
-    };
+    const layout = fitBox(stateRef.current.surfaces, imageWidth, imageHeight);
+    const faceSlotToSurfaceIdx: Record<number, number> = {};
+    stateRef.current.surfaces.forEach((s, i) => { faceSlotToSurfaceIdx[boxSlot(s, i)] = i; });
 
     const faceCanvases: HTMLCanvasElement[] = [];
     const faceTextures: THREE.CanvasTexture[] = [];
@@ -364,8 +311,20 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
       );
     }
 
-    const [bw, bh, bd] = estimateBoxDimensions(stateRef.current.surfaces);
+    const { width: bw, height: bh, depth: bd } = layout;
     const boxGeom = new THREE.BoxGeometry(bw, bh, bd);
+    // Match the artwork axes once. Raycasting will read the same UVs as the shader.
+    const uv = boxGeom.getAttribute('uv');
+    for (const group of boxGeom.groups) {
+      const turns = layout.turns[faceSlotToSurfaceIdx[group.materialIndex!]];
+      if (!turns) continue;
+      const vertices = new Set<number>();
+      for (let k = group.start; k < group.start + group.count; k++) vertices.add(boxGeom.index!.getX(k));
+      for (const i of vertices) {
+        const [u, v] = turnUv(uv.getX(i), 1 - uv.getY(i), turns);
+        uv.setXY(i, u, 1 - v);
+      }
+    }
     const boxMesh = new THREE.Mesh(boxGeom, materials);
     scene.add(boxMesh);
 
@@ -400,9 +359,10 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
       editDrag = null; lastSelectionKey = ''; guides = { vCenter: false, hCenter: false };
     };
     const facePoint = (slot: number, u: number, v: number) => {
+      [u, v] = turnUv(u, v, -(layout.turns[faceSlotToSurfaceIdx[slot]] ?? 0));
       if (slot === 0) return new THREE.Vector3(bw/2, (.5-v)*bh, (.5-u)*bd);
       if (slot === 1) return new THREE.Vector3(-bw/2, (.5-v)*bh, (u-.5)*bd);
-      if (slot === 2) return new THREE.Vector3((v-.5)*bw, bh/2, (.5-u)*bd);
+      if (slot === 2) return new THREE.Vector3((u-.5)*bw, bh/2, (v-.5)*bd);
       if (slot === 3) return new THREE.Vector3((u-.5)*bw, -bh/2, (.5-v)*bd);
       if (slot === 4) return new THREE.Vector3((u-.5)*bw, (.5-v)*bh, bd/2);
       return new THREE.Vector3((.5-u)*bw, (.5-v)*bh, -bd/2);
@@ -434,7 +394,7 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
       event.preventDefault(); event.stopPropagation();
       const a=project(selectedSlot,0,.5),b=project(selectedSlot,1,.5);
       const width=Math.max(60,Math.hypot(a.x-b.x,a.y-b.y));
-      const size={x:width,y:width/Math.max(.25,surface.aspectRatio||1)};
+      const size={x:width,y:width/Math.max(.1,surface.aspectRatio||1)};
       editDrag={gesture:Symbol(),surfaceId:surface.id,elementId:element.id,slot:selectedSlot,start:{x:uv.x*size.x,y:uv.y*size.y},size,element:{...element},handle};
       isDragging=true; dragDist=0; prevX=event.clientX; prevY=event.clientY;
       velocityX=velocityY=0; targetRotX=curRotX; targetRotY=curRotY;
@@ -450,8 +410,7 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
       const index = faceSlotToSurfaceIdx[hit.face.materialIndex];
       const surface = stateRef.current.surfaces[index];
       if (!surface) return null;
-      let u = hit.uv.x, v = 1 - hit.uv.y;
-      if (hit.face.materialIndex === 2) { const originalU = u; u = 1 - v; v = originalU; }
+      const u = hit.uv.x, v = 1 - hit.uv.y;
       return { surface, u, v, slot: hit.face.materialIndex };
     };
 
@@ -466,8 +425,8 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
       const hits = raycaster.intersectObject(boxMesh, false);
       if (!hits.length || hits[0].face == null) return null;
       const matIdx = hits[0].face.materialIndex;
-      const surfIdx = faceSlotToSurfaceIdx[matIdx] ?? 0;
-      const surf = stateRef.current.surfaces[surfIdx] || stateRef.current.surfaces[0];
+      const surfIdx = faceSlotToSurfaceIdx[matIdx];
+      const surf = stateRef.current.surfaces[surfIdx];
       return surf ? surf.id : null;
     };
 
@@ -601,7 +560,7 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
 
     const lastFace = new Map<number, { elements: MockupSurface['elements'] | undefined; aspect?: number; label?: string; badge: boolean; version: number; video: string }>();
     const drawFaceCanvasIfDirty = (matIdx: number): boolean => {
-      const surfIdx = faceSlotToSurfaceIdx[matIdx] ?? 0;
+      const surfIdx = faceSlotToSurfaceIdx[matIdx];
       const surf = stateRef.current.surfaces[surfIdx];
       const isHover = Boolean(surf && surf.id === stateRef.current.hoveredId);
       const isDragTarget = Boolean(surf && surf.id === stateRef.current.dragOverFaceId);
@@ -621,80 +580,32 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
         && old.badge === badge && old.version === mVer && old.video === video) return false;
       lastFace.set(matIdx, { elements: surf?.elements, aspect: surf?.aspectRatio, label: surf?.label, badge, version: mVer, video });
 
-      const S = FACE_CANVAS_SIZE;
       const c = faceCanvases[matIdx];
-      const ctx = c.getContext('2d')!;
-
-      // Clean refined editorial checkerboard base
-      drawGraphicCheckerboard(ctx, S, 32);
-
-      let drewAny = false;
-      if (surf && surf.elements.length > 0) {
-        ctx.save();
-        // Align Top (+Y) UV orientation with the mockup photo (-90deg CCW maps TL->left, TR->back, BR->right, BL->front)
-        if (matIdx === 2) {
-          ctx.translate(S / 2, S / 2);
-          ctx.rotate(-Math.PI / 2);
-          ctx.translate(-S / 2, -S / 2);
-        }
-        for (const item of surf.elements) {
-          const src = stateRef.current.mediaByElementId.get(item.id);
-          if (!src) continue;
-          if (src instanceof HTMLVideoElement && (src.readyState < 2 || src.videoWidth === 0)) {
-            continue;
-          }
-          try {
-            ctx.save();
-            ctx.globalAlpha = item.opacity ?? 1;
-            ctx.translate(item.x * S, item.y * S);
-            const aspect = surf.aspectRatio || 1;
-            ctx.scale(1 / aspect, 1);
-            ctx.rotate((item.rotation * Math.PI) / 180);
-            ctx.drawImage(
-              src as CanvasImageSource,
-              (-item.width * S * aspect) / 2,
-              (-item.height * S) / 2,
-              item.width * S * aspect,
-              item.height * S
-            );
-            ctx.restore();
-            drewAny = true;
-          } catch {
-            // Video frame pending
-          }
-        }
-        ctx.restore();
-      }
-
+      const drewAny = !!surf && renderSurfaceElementsToCanvas(
+        c, surf, stateRef.current.mediaByElementId, FACE_CANVAS_SIZE
+      );
       faceHasArt[matIdx] = drewAny;
-      const label = surf ? surf.label : String(surfIdx + 1).padStart(2, '0');
-
-      if (!drewAny) {
-        // Iconic Swiss editorial typography on blank faces (aligned upright for the viewer)
+      const ctx = c.getContext('2d')!;
+      const S = Math.min(c.width, c.height);
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-over';
+      drawGraphicCheckerboard(ctx, c.width, c.height);
+      ctx.restore();
+      const label = surf?.label ?? '';
+      if (!drewAny && surf) {
         ctx.save();
-        if (matIdx === 2) {
-          ctx.translate(S / 2, S / 2);
-          ctx.rotate(-Math.PI / 2);
-          ctx.translate(-S / 2, -S / 2);
-        }
         ctx.font = `400 ${Math.round(S * 0.24)}px ${designTokens.font.family}`;
         ctx.textBaseline = 'alphabetic';
         ctx.fillStyle = '#141414';
-        ctx.fillText(label, Math.round(S * 0.068), Math.round(S * 0.91));
+        ctx.fillText(label, Math.round(S * 0.068), c.height - Math.round(S * 0.09));
         ctx.restore();
-      } else if (isHover || isDragTarget) {
-        // When artwork is placed, NEVER collide giant text over user art — show a crisp Swiss corner badge on hover/drag only
+      } else if (surf && badge) {
         ctx.save();
-        if (matIdx === 2) {
-          ctx.translate(S / 2, S / 2);
-          ctx.rotate(-Math.PI / 2);
-          ctx.translate(-S / 2, -S / 2);
-        }
         const pad = Math.round(S * 0.045);
         const bwPill = Math.round(S * 0.16);
         const bhPill = Math.round(S * 0.095);
         const rx = pad;
-        const ry = S - pad - bhPill;
+        const ry = c.height - pad - bhPill;
         ctx.fillStyle = 'rgba(18,18,18,0.82)';
         ctx.beginPath();
         ctx.roundRect(rx, ry, bwPill, bhPill, bhPill / 2);
@@ -717,11 +628,27 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
     const fitCamera = () => {
       const aspect = width / height;
       camera.aspect = aspect;
-      const radius = Math.sqrt(bw * bw + bh * bh + bd * bd) / 2;
-      const fov = camera.fov * Math.PI / 180;
-      const distance = radius / Math.sin(Math.atan(Math.tan(fov / 2) * Math.min(1, aspect))) * 1.10;
-      const direction = estimateMatchedCameraPos(stateRef.current.surfaces).normalize().lerp(new THREE.Vector3(1, 0.74, 1).normalize(), 0.65).normalize();
-      camera.position.copy(direction.multiplyScalar(distance)); camera.lookAt(0, 0, 0); camera.updateProjectionMatrix();
+      const { yaw, pitch, roll, shiftX, shiftY } = layout;
+      const radius = Math.hypot(bw, bh, bd) / 2;
+      const distance = Math.max(layout.distance, 1.25 * radius);
+      camera.near = Math.max(.001, distance - radius * 1.2);
+      camera.far = distance + radius * 2;
+      const padding = 1.10 + Math.hypot(shiftX, shiftY) / distance;
+      camera.fov = 2 * Math.atan(Math.tan(Math.asin(radius / distance)) * padding / Math.min(1, aspect)) * 180 / Math.PI;
+      camera.position.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch))
+        .multiplyScalar(distance);
+      camera.up.set(0, 1, 0);
+      camera.lookAt(0, 0, 0);
+      camera.rotateZ(roll);
+      camera.translateX(-shiftX);
+      camera.translateY(shiftY);
+      camera.updateProjectionMatrix();
+      // Recenter the viewport without changing the perspective of an off-axis subject.
+      const m = camera.projectionMatrix.elements;
+      m[8] = shiftX / distance * m[0];
+      m[9] = -shiftY / distance * m[5];
+      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+      camera.updateMatrixWorld(true);
     };
     let rafId = 0;
     const schedule = () => {
@@ -795,7 +722,7 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
       let faceUpdated = false;
       for (let i = 0; i < 6; i++) {
         if (drawFaceCanvasIfDirty(i)) faceUpdated = true;
-        const surfIdx = faceSlotToSurfaceIdx[i] ?? 0;
+        const surfIdx = faceSlotToSurfaceIdx[i];
         const surf = stateRef.current.surfaces[surfIdx];
         const tActive = surf && surf.id === stateRef.current.activeSurfaceId ? 1 : 0;
         const tHover = surf && surf.id === stateRef.current.hoveredId ? 1 : 0;
@@ -876,12 +803,12 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, []);
+  }, [geometryKey]);
 
   const [justDropped, setJustDropped] = useState(false);
 
   const handleDragEnter = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes('Files')) return;
+    if (!isArtworkDrag(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
     const hitId = raycastFaceRef.current?.(e.clientX, e.clientY) ?? activeSurfaceId;
@@ -889,7 +816,7 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
   };
 
   const handleDragOver = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes('Files')) return;
+    if (!isArtworkDrag(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     const hitId = raycastFaceRef.current?.(e.clientX, e.clientY) ?? activeSurfaceId;
@@ -897,7 +824,7 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
   };
 
   const handleDragLeave = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes('Files')) return;
+    if (!isArtworkDrag(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -911,8 +838,8 @@ export const Proxy3DCanvas: React.FC<Proxy3DCanvasProps> = ({
     const hitId = raycastFaceRef.current?.(e.clientX, e.clientY) ?? activeSurfaceId;
     dragDepthRef.current = 0;
     setDragOverFaceId(null);
-    const file = e.dataTransfer.files?.[0];
-    if (file && (isImageFile(file) || isVideoFile(file))) {
+    const [file] = artworkFiles(e.dataTransfer);
+    if (file) {
       onDropMediaOnSurface(hitId, file);
       setJustDropped(true);
       window.setTimeout(() => setJustDropped(false), 200);

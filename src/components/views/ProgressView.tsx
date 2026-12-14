@@ -1,8 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { motion } from 'motion/react';
 import { useAppStore } from '../../store/useAppStore';
 import type { ProgressInfo } from '../../types/mockup';
+import { useMatchCut } from '../motionConfig';
 import { ProgressStack } from './ProgressStack';
+import { advanceCounter, estimateLimit, progressLines, progressPhrases } from './progressFeedback';
+import { MESSAGE_SECONDS } from './progressMessages';
 
 interface FinishRamp {
   startVal: number;
@@ -73,8 +77,39 @@ export function waitForSmoothProgress100(
   });
 }
 
-export const ProgressView: React.FC = () => {
+// Keyed by the real phase, so a new label appears immediately even if a
+// previous phrase was midway through its interval.
+export function ProgressLabel({ label, subject, complete, paused }: Pick<ProgressInfo, 'label' | 'subject'> & { complete: boolean; paused: boolean }) {
+  const cut = useMatchCut();
+  const [messages] = useState(() => {
+    const { referenceImages, variationStrength, aspectRatio, targetResolution } = useAppStore.getState();
+    return progressPhrases(label, subject, {
+      hasReferences: referenceImages.length > 0, variationStrength, aspectRatio, targetResolution,
+    }, Math.random);
+  });
+  const [index, setIndex] = useState(0);
+  useEffect(() => {
+    if (complete || paused || messages.length < 2) return;
+    const timer = window.setInterval(() => setIndex(i => (i + 1) % messages.length), MESSAGE_SECONDS * 1000);
+    return () => window.clearInterval(timer);
+  }, [complete, paused, messages]);
+
+  const [first, second] = progressLines(complete ? label : messages[index]);
+  return (
+    <motion.span key={index} {...cut.label} className="progress-title" aria-hidden="true">
+      <span className="progress-lines">
+        {first}{second && <><br />{second}</>}
+        {!complete && <span className="progress-dots" data-paused={paused}>
+          <span>.</span><span>.</span><span>.</span>
+        </span>}
+      </span>
+    </motion.span>
+  );
+}
+
+export const ProgressView: React.FC<{ paused: boolean }> = ({ paused }) => {
   const progress = useAppStore(s => s.progress);
+  const status = useMemo(() => progressPhrases(progress.label, progress.subject)[0], [progress.label, progress.subject]);
   const [displayPct, setDisplayPct] = useState(() => Math.max(1, Math.min(99, progress.percent)));
   const valueRef = useRef(Math.max(1, Math.min(99, progress.percent)));
   const finishRampRef = useRef<FinishRamp | null>(null);
@@ -92,21 +127,14 @@ export const ProgressView: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    // Reset cleanly when a brand-new job begins near 0
-    if (progress.percent < 100 && progress.percent < valueRef.current - 35) {
-      const start = Math.max(1, progress.percent);
-      valueRef.current = start;
-      liveDisplayedPct = start;
-      finishRampRef.current = null;
-      finishCompletedForCurrentJob = false;
-      setDisplayPct(start);
-    }
-    // Animate only to a reported milestone. A paused batch must not keep advancing.
+    // A new job mounts a fresh view. Preserve the estimate across pauses and retries.
+    if (paused && progress.percent < 100) return;
     let rafId = 0;
+    let timer = 0;
     let lastTs = performance.now();
 
     const step = (now: number) => {
-      const dt = Math.min(0.1, Math.max(0.004, (now - lastTs) / 1000));
+      const dt = Math.min(0.4, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
 
       const cur = valueRef.current;
@@ -140,11 +168,8 @@ export const ProgressView: React.FC = () => {
             flushFinishResolvers();
           }
         }
-      } else if (cur < realTarget) {
-        // Smooth capped catch-up toward real milestone so intermediate leaps never skip abruptly
-        const gap = realTarget - cur;
-        const speedPerSec = Math.min(44, Math.max(gap * 2.1, 9.0));
-        valueRef.current = Math.min(realTarget, cur + speedPerSec * dt);
+      } else {
+        valueRef.current = advanceCounter(cur, realTarget, dt);
       }
 
       liveDisplayedPct = valueRef.current;
@@ -152,21 +177,28 @@ export const ProgressView: React.FC = () => {
       setDisplayPct((prev) => (prev === rounded ? prev : rounded));
       if (valueRef.current < realTarget || (realTarget >= 100 && !finishRampRef.current?.completed)) {
         rafId = requestAnimationFrame(step);
+      } else if (rounded < estimateLimit(realTarget)) {
+        // No frame loop for a number that changes only every few seconds.
+        timer = window.setTimeout(() => step(performance.now()), 250);
       }
     };
 
     rafId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(rafId);
-  }, [progress.percent]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timer);
+    };
+  }, [progress.percent, paused]);
 
   return (
     <>
       <ProgressStack />
-      <span className="sr-only" role="status">{progress.label} {progress.detail}</span>
+      <span className="sr-only" role="status">{status} {progress.detail}</span>
       {/* Keep the counter legible across both panels as the divider moves underneath it. */}
       {createPortal(
         <p
-          role="progressbar" aria-label={progress.label} aria-valuenow={displayPct}
+          role="progressbar" aria-label={status} aria-valuenow={displayPct}
+          aria-valuetext={displayPct === 100 ? '100%' : `${displayPct}% estimated${paused ? ', paused' : ''}`}
           style={{ bottom: 'calc(var(--ui-space-4) + env(safe-area-inset-bottom, 0px))' }}
           className="fixed right-[var(--ui-space-5)] z-[55] pointer-events-none select-none font-display font-normal ui-type-counter tabular-nums-strict whitespace-nowrap text-white mix-blend-difference"
         >

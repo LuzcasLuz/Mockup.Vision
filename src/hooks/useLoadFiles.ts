@@ -11,14 +11,37 @@ import { beginLoad, useAppStore } from '../store/useAppStore';
 
 export type FileLoader = ReturnType<typeof useLoadFiles>;
 
-/** Both pickers and window drops share one request sequence, even across views. */
+/** Examples, file pickers and window drops share one request sequence across views. */
 export function useLoadFiles() {
   const [reading, setReading] = useState(false);
   const latest = useRef(0);
 
+  const [openingExample, setOpeningExample] = useState<string>();
+  const openExample = async (id: string) => {
+    if (openingExample || reading || useAppStore.getState().stage !== 'home') return;
+    const current = beginLoad();
+    setOpeningExample(id);
+    try {
+      const response = await fetch(`/examples/${id}${MOCKUP_FILE_EXTENSION}`);
+      if (!response.ok) throw new Error();
+      const blob = await response.blob();
+      if (!current()) return;
+      const project = await importMockupProject(blob);
+      if (!current()) {
+        for (const scene of project.scenes) releaseSceneUrls(scene, []);
+        return;
+      }
+      useAppStore.getState().openProjectInStudio(project, { previewOnly: true });
+    } catch {
+      if (current()) useAppStore.getState().setErrorMessage('Could not open this example. Try again or choose another one.');
+    } finally {
+      setOpeningExample(undefined);
+    }
+  };
+
   const handleFiles = useCallback(async (incoming: File[], partIndex?: number) => {
-    const file = incoming.find(f => MOCKUP_FILE_EXTENSION.test(f.name)) ?? incoming[0];
-    if (!file) return;
+    if (!incoming.length) return;
+    const archive = incoming.find(isMockupArchiveFile);
     const state = useAppStore.getState();
     if (state.stage === 'initial_load') state.setStage('home');
     const id = ++latest.current;
@@ -27,11 +50,9 @@ export function useLoadFiles() {
     setReading(true);
     let urls: string[] = [];
     try {
-      const archive = await isMockupArchiveFile(file);
-      if (!current()) return;
       if (archive) {
         try {
-          const project = await importMockupProject(file, partIndex);
+          const project = await importMockupProject(archive, partIndex);
           if (!current()) {
             for (const scene of project.scenes) releaseSceneUrls(scene, []);
             return;
@@ -46,9 +67,9 @@ export function useLoadFiles() {
       }
 
       // Only photos and oversized legacy collections need a selection screen.
-      const meta = archive ? await peekMockupArchive(file) : null;
-      const files = meta ? [file] : incoming.filter(isImageFile);
-      if (!files.length) throw new Error('Choose photos or a mockup project.');
+      const meta = archive ? await peekMockupArchive(archive) : null;
+      const files = archive ? [archive] : incoming.filter(isImageFile);
+      if (!files.length) throw new Error(`Choose photos or a ${MOCKUP_FILE_EXTENSION} project.`);
       if (!meta) checkProjectSize(files.length);
       urls = meta ? [meta.thumbnailUrl] : files.map(f => URL.createObjectURL(f));
       if (!current()) return;
@@ -88,7 +109,7 @@ export function useLoadFiles() {
       const { stage } = useAppStore.getState();
       // Other views own their image/video drops. Projects always take priority.
       if (stage !== 'initial_load' && stage !== 'home' && stage !== 'load' &&
-          !files.some(file => MOCKUP_FILE_EXTENSION.test(file.name))) return;
+          !files.some(isMockupArchiveFile)) return;
       event.stopPropagation();
       void handleFiles(files);
     };
@@ -100,5 +121,5 @@ export function useLoadFiles() {
     };
   }, [handleFiles]);
 
-  return { handleFiles, reading };
+  return { handleFiles, reading, openExample, openingExample };
 }

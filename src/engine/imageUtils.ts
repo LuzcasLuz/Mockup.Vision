@@ -18,6 +18,35 @@ export function isImageFile(file: { type?: string; name?: string }): boolean {
   return false;
 }
 
+export function isArtworkDrag(data: DataTransfer): boolean {
+  return data.types.some(type => type === 'Files' || type === 'text/html' || type === 'text/uri-list');
+}
+
+/** Read the transfer synchronously, while the paste or drop event still owns it. */
+export function artworkFiles(data: DataTransfer): File[] {
+  const files = Array.from(data.files);
+  if (!files.length) {
+    for (const item of Array.from(data.items)) {
+      const file = item.kind === 'file' && item.getAsFile();
+      if (file) files.push(file);
+    }
+  }
+  if (files.length) return files.filter(file => isImageFile(file) || isVideoFile(file));
+
+  // Some apps drag an inline image instead of a file. Never fetch external URLs.
+  const uri = data.getData('text/uri-list').trim();
+  const inline = uri.startsWith('data:image/') ? uri
+    : data.getData('text/html').match(/<img\b[^>]*?\ssrc=["'](data:image\/[^"']+)["']/i)?.[1];
+  const match = inline?.match(/^data:(image\/[\w.+-]+);base64,([a-z0-9+/=\s]+)$/i);
+  if (!match) return [];
+  try {
+    const blob = base64ToBlob(match[2], match[1]);
+    return [new File([blob], 'Artwork', { type: blob.type })];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Single-pass artwork image decoder for huge photos (e.g. 24MP-50MP PNG/JPG/SVG):
  * Decodes ONCE and produces:
@@ -200,7 +229,8 @@ export function base64ToBlob(base64: string, mimeType = 'image/png'): Blob {
 
 export async function blobToRgba(
   blob: Blob,
-  maxDim?: number
+  maxDim?: number,
+  smooth = true
 ): Promise<{ rgba: Uint8Array; width: number; height: number; origWidth: number; origHeight: number }> {
   const bmp = await createImageBitmap(blob);
   const origWidth = bmp.width;
@@ -220,6 +250,7 @@ export async function blobToRgba(
     bmp.close();
     throw new Error('Could not initialize OffscreenCanvas 2D context');
   }
+  ctx.imageSmoothingEnabled = smooth;
   ctx.drawImage(bmp, 0, 0, width, height);
   bmp.close();
 

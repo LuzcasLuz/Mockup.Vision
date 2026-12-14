@@ -1,6 +1,7 @@
+import { boardAspect } from '../placements';
 import { designTokens } from '../../design/tokens';
 import { writePsdUint8Array, type Layer, type LinkedFile, type Psd, type Warp } from 'ag-psd';
-import { MockupGpuRenderer } from './MockupRenderer';
+import { hasScreenGlow, MockupGpuRenderer } from './MockupRenderer';
 import { renderFilmCanvas } from './FilmSimulation';
 import { yieldExport } from './exporter';
 import { imagePixels } from '../imageUtils';
@@ -354,6 +355,7 @@ async function buildSmartObjectChildPsd(
     children: childLayers,
   };
 
+  await compressLayers(childLayers);
   const childPsdBytes = await encodePsd(childPsd);
 
   return { childPsdBytes, compositeCanvas };
@@ -501,7 +503,6 @@ interface SharedSmartObject {
 async function buildScenePsd(
   opts: PsdExportOptions,
   { width: outW, height: outH }: Dimensions,
-  compressFinish: boolean,
   shared: Map<string, SharedSmartObject>
 ): Promise<{ psd: Psd; width: number; height: number }> {
   const { scene, onProgress } = opts;
@@ -564,7 +565,7 @@ async function buildScenePsd(
     // 3. Build Smart Object + Layers for each surface
     for (let i = 0; i < outputs.length; i++) {
       const surf = outputs[i];
-      const aspect = Math.max(0.25, Math.min(4, surf.aspectRatio || 1));
+      const aspect = boardAspect(surf.aspectRatio);
       const slot = owners[i];
       const soLong = boardResolution(scene.surfaces[slot], outW, outH, activeVr);
       let soW = aspect >= 1 ? soLong : Math.max(128, Math.round(soLong * aspect));
@@ -664,10 +665,9 @@ async function buildScenePsd(
       };
 
       const groupChildren: Layer[] = [smartObjectLayer];
-      const emission = (surf.material ?? scene.material) === 'glass_screen' ? compSettings.emissiveBoost : 0;
       const shadowOpacity = Math.min(
         1,
-        Math.max(0, (surf.finish?.shadowStrength ?? compSettings.shadowStrength) * (1 - emission * 0.65))
+        Math.max(0, surf.finish?.shadowStrength ?? compSettings.shadowStrength)
       );
       const reflectionOpacity = Math.min(
         1,
@@ -744,6 +744,8 @@ async function buildScenePsd(
       ? scene
       : {
           ...scene,
+          // The template guide isn't illuminated artwork.
+          compositing: { ...scene.compositing, emissiveBoost: 0 },
           surfaces: scene.surfaces.map((s) => ({
             ...s,
             // Treat placeholder canvas as active art in the composite preview if blank template was rendered
@@ -773,18 +775,23 @@ async function buildScenePsd(
           })),
         };
 
-    let compositeCanvas = await renderTiledWebGLToCanvas(gpuRenderer, tileCanvas, previewScene, outW, outH, {
-      supersample: true,
-    });
-
-    if ((scene.compositing.filmStrength ?? 0) > 0) {
-      const developed = makeCanvas(outW, outH);
-      developed
-        .getContext('2d')!
-        .drawImage(renderFilmCanvas(compositeCanvas, scene.compositing.filmStrength, scene.id), 0, 0);
-      // Corrections below include the captured film, lighting, ink, lens and focus response.
-      compositeCanvas = developed;
-    }
+    const renderFrame = async (frame: MockupScene) => {
+      const canvas = await renderTiledWebGLToCanvas(gpuRenderer, tileCanvas, frame, outW, outH, {
+        supersample: true,
+      });
+      if (frame.compositing.filmStrength > 0) {
+        const developed = renderFilmCanvas(canvas, frame.compositing.filmStrength, frame.id);
+        const ctx = canvas.getContext('2d')!;
+        ctx.clearRect(0, 0, outW, outH);
+        ctx.drawImage(developed, 0, 0);
+      }
+      return canvas;
+    };
+    const compositeCanvas = await renderFrame(previewScene);
+    // Isolate the added light after focus and film, outside the surface groups.
+    const withoutGlow = hasScreenGlow(previewScene)
+      ? await renderFrame({ ...previewScene, compositing: { ...compSettings, emissiveBoost: 0 } })
+      : undefined;
 
     onProgress?.(80);
 
@@ -814,7 +821,7 @@ async function buildScenePsd(
       references.unshift(original);
     }
     onProgress?.(88);
-    const match = await matchCanvas(basePhotoCanvas, surfaceGroups, compositeCanvas, isTransparent, compressFinish);
+    const match = await matchCanvas(basePhotoCanvas, surfaceGroups, compositeCanvas, isTransparent, withoutGlow);
     onProgress?.(100);
     const editable: Layer[] = [
       { name: 'Base photo', canvas: basePhotoCanvas, blendMode: 'normal' },
@@ -845,6 +852,7 @@ async function buildScenePsd(
       ],
     };
 
+    await compressLayers(psd.children!);
     return { psd, width: outW, height: outH };
   } finally {
     gpuRenderer.dispose();
@@ -924,7 +932,8 @@ export function offsetLayer(layer: Layer, dx: number, dy: number): Layer {
   return next;
 }
 
-// Use lossless PackBits (RLE) instead of synchronous JavaScript DEFLATE on every channel.
+// Large raster layers already have native ZIP channels. Only ask ag-psd to
+// DEFLATE the remaining masks in a worker. The composite stays Photoshop RLE.
 async function encodePsd(psd: Psd) {
   if (typeof document !== 'undefined') return writePsdUint8Array(psd, { compress: false, generateThumbnail: true });
   // OffscreenCanvas has no synchronous toDataURL. Supply the same 160px JPEG thumbnail directly.
@@ -937,7 +946,7 @@ async function encodePsd(psd: Psd) {
   context.drawImage(psd.canvas!, 0, 0);
   const jpeg = await thumb.convertToBlob({ type: 'image/jpeg', quality: 1 });
   const thumbnailRaw = { width, height, data: new Uint8Array(await jpeg.arrayBuffer()) };
-  return writePsdUint8Array({ ...psd, imageResources: { ...psd.imageResources, thumbnailRaw } }, { compress: false });
+  return writePsdUint8Array({ ...psd, imageResources: { ...psd.imageResources, thumbnailRaw } }, { compress: true });
 }
 
 export async function exportLayeredMockupPsd(
@@ -945,9 +954,6 @@ export async function exportLayeredMockupPsd(
 ): Promise<PsdExportResult> {
   const scenes = opts.scenes?.length ? opts.scenes : [opts.scene];
   const sizes = scenes.map(scene => imageExportSize(scene, opts.maxDimension ?? 4096));
-  // Two RGBA finish layers at 4096² use 128 MiB. Above that, pack them per
-  // photo so a gallery or an 8K export doesn't retain all those canvases.
-  const compressFinish = sizes.reduce((sum, size) => sum + size.width * size.height, 0) > 4096 ** 2;
   const activeIndex = Math.max(0, scenes.findIndex((s) => s.id === opts.scene.id));
   const shared = new Map<string, SharedSmartObject>();
   const documents: Awaited<ReturnType<typeof buildScenePsd>>[] = [];
@@ -960,7 +966,6 @@ export async function exportLayeredMockupPsd(
           onProgress: (p) => opts.onProgress?.(Math.round(((i + p / 100) / scenes.length) * 90)),
         },
         sizes[i],
-        compressFinish,
         shared
       )
     );
@@ -1012,6 +1017,26 @@ export async function exportLayeredMockupPsd(
     height,
     surfaceCount: shared.size,
   };
+}
+
+// Only replace pixels after compositing. A base layer and a hidden source
+// layer may share a canvas but still need their own bounds and edit metadata.
+async function compressLayers(layers: Layer[], cache = new WeakMap<HTMLCanvasElement, Layer>()) {
+  if (typeof CompressionStream === 'undefined') return;
+  for (const layer of layers) {
+    if (layer.children) await compressLayers(layer.children, cache);
+    const canvas = layer.canvas;
+    if (!canvas || layer.mask || layer.realMask || layer.rawData) continue;
+    const pixels = cache.get(canvas) ?? await compressedLayer('', canvas);
+    if (!pixels.rawData) continue;
+    cache.set(canvas, pixels);
+    layer.left ??= 0;
+    layer.top ??= 0;
+    layer.right ??= layer.left + pixels.right!;
+    layer.bottom ??= layer.top + pixels.bottom!;
+    layer.rawData = pixels.rawData;
+    delete layer.canvas;
+  }
 }
 
 // Read each strip only once and split it into the four planar PSD channels.
@@ -1122,14 +1147,14 @@ async function processedMaps(
 }
 
 /** Reproduce the editable PSD stack, then solve for residual optical effects.
- * Two neutral blend fields leave the actual Smart Objects visible and editable.
+ * Neutral blend layers leave the actual Smart Objects visible and editable.
  * The corrections describe this exposure and are intentionally switchable. */
 async function matchCanvas(
   base: HTMLCanvasElement,
   groups: Layer[],
   target: HTMLCanvasElement,
   transparent: boolean,
-  compressFinish: boolean
+  withoutGlow?: HTMLCanvasElement
 ) {
   const { width: w, height: h } = base;
   const stack = makeCanvas(w, h),
@@ -1169,17 +1194,19 @@ async function matchCanvas(
     ctx.drawImage(comp, x, y);
     comp.width = 1;
   }
-  // Solve both corrections in one pass. Reuse the consumed stack rows for density.
+  // Reuse the consumed stack and unlit rows for the density and glow layers.
   const output = target.getContext('2d')!;
+  const glow = withoutGlow?.getContext('2d');
   const light = makeCanvas(w, h);
   const paint = light.getContext('2d')!;
   const matte = transparent ? makeCanvas(w, h) : undefined;
   const alpha = matte?.getContext('2d');
-  let hasDensity = false, hasLight = false;
+  let hasDensity = false, hasLight = false, hasGlow = false;
   for (let y = 0; y < h; y += 128) {
     const lines = Math.min(h - y, 128);
     const density = ctx.getImageData(0, y, w, lines);
     const optics = output.getImageData(0, y, w, lines);
+    const unlit = glow?.getImageData(0, y, w, lines);
     const maskRows = alpha?.createImageData(w, lines);
     const src = density.data, dst = optics.data, mask = maskRows?.data;
     for (let k = 0; k < src.length; k += 4) {
@@ -1188,15 +1215,23 @@ async function matchCanvas(
         mask[k + 3] = 255;
       }
       for (let c = k; c < k + 3; c++) {
-        const a = src[c], b = dst[c];
+        const a = src[c];
+        // Solve Screen(base, layer) = target for the extra light only.
+        const b = unlit ? Math.min(unlit.data[c], dst[c]) : dst[c];
+        if (unlit) {
+          if (dst[c] > b) hasGlow = true;
+          unlit.data[c] = dst[c] > b ? (255 * (dst[c] - b)) / (255 - b) : 0;
+        }
         if (b < a) hasDensity = true;
         if (b > a) hasLight = true;
         src[c] = b < a ? (255 * b) / a : 255;
         dst[c] = b > a ? (255 * (b - a)) / (255 - a) : 0;
       }
       src[k + 3] = dst[k + 3] = 255;
+      if (unlit) unlit.data[k + 3] = 255;
     }
     if (maskRows) alpha!.putImageData(maskRows, 0, y);
+    if (unlit) glow!.putImageData(unlit, 0, y);
     ctx.putImageData(density, 0, y);
     paint.putImageData(optics, 0, y);
   }
@@ -1204,12 +1239,14 @@ async function matchCanvas(
   for (const [changed, name, blendMode, canvas] of [
     [hasDensity, 'Density & ink', 'multiply', stack],
     [hasLight, 'Light & optics', 'screen', light],
+    [hasGlow, 'Screen Glow', 'screen', withoutGlow],
   ] as const) {
+    if (!canvas) continue;
     if (!changed) {
       canvas.width = 1;
       continue;
     }
-    const field = compressFinish ? await compressedLayer(name, canvas) : { name, canvas };
+    const field = await compressedLayer(name, canvas);
     corrections.push({ ...field, blendMode });
     if (!field.canvas) canvas.width = 1;
   }
