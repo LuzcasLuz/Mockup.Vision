@@ -23,6 +23,12 @@ cargo test --locked --manifest-path crates/mockup-core/Cargo.toml
 
 For Rust changes, install the `wasm32-unknown-unknown` target, run `npm run build:wasm` and include the rebuilt module. Binaryen is optional.
 
+## Updating the assistant skill
+
+The [installer](https://github.com/vercel-labs/skills) copies only `skills/mockup-vision`. After changing the rendering engine or the WebAssembly module, run `node skills/build-skill.mjs` and commit the refreshed assets with their source. Run `node skills/build-skill.mjs --check` to verify them. Keep the skill in the GitHub-only list so the editor download stays independent.
+
+To test distribution, run `npx skills add /path/to/Mockup.Vision --skill mockup-vision -a codex -y` from an empty directory. Use the installed copy to export the sample box and check for three embedded designs.
+
 ## Preparing examples
 
 The app and tests use the prepared projects in `public/examples`. To refresh them, use the original single-photo exports named after the entries in `src/examples.ts`. Keep the originals outside the public directory.

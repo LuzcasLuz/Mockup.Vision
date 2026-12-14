@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mockup Vision"
+  short_description: "Create editable PSD, MCKP and image mockups"
+  default_prompt: "Use $mockup-vision to show me four mockup options and turn my pick into a layered Photoshop PSD, a Mockup Vision project and a PNG."

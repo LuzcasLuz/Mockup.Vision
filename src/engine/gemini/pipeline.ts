@@ -253,7 +253,7 @@ function assembleLayers(build: () => Promise<MockupScene>) {
   return scene;
 }
 
-const prompts = {
+export const mapPrompts = {
   mask: buildPrintableMaskPrompt,
   regions: buildRegionPrompt,
   cutout: buildObjectCutoutMaskPrompt,
@@ -372,8 +372,14 @@ async function fetchLayer(
   // Input compression limits should never lower the requested output resolution.
   const size = isMaskMap(kind) && master !== src ? await loadImageDimensions(master) : a;
   const resolution = mapSize(kind, Math.max(size.width, size.height), options.resolution);
-  const blob = await requestLayer(key, src, prompts[kind](analysis), kind, master, resolution, options.signal);
+  const blob = await requestLayer(key, src, mapPrompts[kind](analysis), kind, master, resolution, options.signal);
   options.onResponse?.(blob);
+  return validateLayer(a, analysis, kind, blob);
+}
+
+async function validateLayer(
+  a: { width: number; height: number }, analysis: StructuralAnalysis, kind: MapKey, blob: Blob
+) {
   const b = await loadImageDimensions(blob);
   if (Math.abs((a.width * b.height) / (a.height * b.width) - 1) > (isMaskMap(kind) ? 0.005 : 0.025)) {
     throw new Error(mapNames[kind] + ' framing differs from the photo.');
@@ -404,6 +410,21 @@ async function fetchLayer(
     });
   }
   return blob;
+}
+
+/** Assemble maps returned by an external Nano Banana 3 tool without making any provider calls. */
+export async function buildSceneFromMaps(
+  masterBlob: Blob, structure: StructuralAnalysis, maps: Perception['maps']
+): Promise<MockupScene> {
+  if (!maps.regions || !maps.white) throw new Error('Both the surface map and the white plate are required.');
+  const analysis = normalizeAnalysis(structure);
+  const size = await loadImageDimensions(masterBlob);
+  for (const kind of MAP_KEYS) {
+    const blob = maps[kind];
+    if (blob) await validateLayer(size, analysis, kind, blob);
+  }
+  const perception: Perception = { version: 1, analysis, maps: { ...maps }, errors: {} };
+  return assembleLayers(() => assemble(masterBlob, perception));
 }
 
 // Retain successes during a batch retry only while its master is reachable.

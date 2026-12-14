@@ -17,10 +17,11 @@ if (approved.size !== files.length || files.some(name =>
 // Use only in the public checkout, after staging. A ZIP build has no Git metadata.
 if (process.argv.includes('--check-git')) {
   const tracked = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean);
-  // Review the illustrated README in Git without shipping its media in source.zip.
+  // Review the illustrated README and installable skill without duplicating them in the editor download.
   const reviewed = new Set([...files, ...githubOnly]);
+  const skillFile = /^skills\/(?:build-skill\.mjs|renderer\.mjs|mockup-vision\/(?:[\w-]+\/)*[\w-]+(?:\.(?:md|yaml|mjs|js|wasm|html|txt))?)$/;
   if (reviewed.size !== files.length + githubOnly.length ||
-      githubOnly.some(name => name !== 'README.md' && !/^docs\/media\/[\w-]+\.(gif|jpg|mp4)$/.test(name)) ||
+      githubOnly.some(name => name !== 'README.md' && !/^docs\/media\/[\w-]+\.(gif|jpg|mp4)$/.test(name) && !skillFile.test(name)) ||
       tracked.length !== reviewed.size || tracked.some(name => !reviewed.has(name))) {
     throw new Error('The Git index differs from the reviewed release list.');
   }

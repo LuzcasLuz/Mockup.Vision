@@ -4,7 +4,7 @@
 
 Upload a photo or describe a scene. Mockup Vision finds the printable area, places the corner pins and fits your artwork to the surface. Save the setup once and you can swap designs without generating the photo again.
 
-[Open Mockup Vision](https://mockup.vision/) · [Download the walkthrough (MP4, 1:20, English)](https://github.com/LuzcasLuz/Mockup.Vision/raw/refs/heads/main/docs/media/mockup-vision.mp4) · [Run locally](#run-locally)
+[Open Mockup Vision](https://mockup.vision/) · [Install the skill](#install-the-skill) · [Download the walkthrough (MP4, 1:20, English)](https://github.com/LuzcasLuz/Mockup.Vision/raw/refs/heads/main/docs/media/mockup-vision.mp4) · [Run locally](#run-locally)
 
 <img src="docs/media/place.gif" width="100%" alt="Four corner pins mark the notebook. The first design fits the cover automatically. A second design turns the cover green in the same photo.">
 
@@ -17,6 +17,22 @@ On [mockup.vision](https://mockup.vision/), open the stack of examples and choos
 Drag the artwork to move it, pull a handle to resize it or use the top handle to rotate it. If an edge needs a little work, open **Corner Pins** and adjust that corner. Save a **.mckp** project to use the same setup again.
 
 **No API key needed** to edit or export a saved project or any of the seven examples. Try Posters, Box, Building, Notebook, Phone, Tablet or Tube.
+
+## Install the skill
+
+Use [Mockup Vision](skills/mockup-vision/SKILL.md) in your AI assistant. Run this in your project with [Node.js 22.20 or newer](https://github.com/vercel-labs/skills#install-a-skill) and choose your assistant.
+
+```sh
+npx skills add LuzcasLuz/Mockup.Vision --skill mockup-vision
+```
+
+Add `-g` to use it across projects. Start a new chat and try this request.
+
+> Use Mockup Vision to show me four coffee pouch mockups in morning light. Let me pick one, then give me an editable Photoshop file, a .mckp project and a PNG.
+
+New images and photo preparation use **Nano Banana 3** through Gemini or a connected MCP such as Magnific or Higgsfield. These steps can cost credits. To try it without generation, attach the [sample box](public/examples/box.mckp) and ask for a layered PSD.
+
+Local exports use Chrome or Chromium with WebGL2 and Playwright. The renderer comes with the skill. You can also open a saved project at [mockup.vision](https://mockup.vision/) using **Load mockup**.
 
 ## Where Nano Banana 3 comes in
 

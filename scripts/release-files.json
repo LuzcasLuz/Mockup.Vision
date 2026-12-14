@@ -187,6 +187,20 @@
     "docs/media/motion.gif",
     "docs/media/passes.jpg",
     "docs/media/photoshop.gif",
-    "docs/media/place.gif"
+    "docs/media/place.gif",
+    "skills/build-skill.mjs",
+    "skills/mockup-vision/SKILL.md",
+    "skills/mockup-vision/agents/openai.yaml",
+    "skills/mockup-vision/assets/LICENSE",
+    "skills/mockup-vision/assets/NOTICE",
+    "skills/mockup-vision/assets/RUST-NOTICES.html",
+    "skills/mockup-vision/assets/THIRD-PARTY-NOTICES.txt",
+    "skills/mockup-vision/assets/renderer/renderer.js",
+    "skills/mockup-vision/assets/renderer/wasm/mockup_core.wasm",
+    "skills/mockup-vision/assets/renderer/workers/projectImageWorker.js",
+    "skills/mockup-vision/assets/renderer/workers/worker.js",
+    "skills/mockup-vision/references/production.md",
+    "skills/mockup-vision/scripts/mockup.mjs",
+    "skills/renderer.mjs"
   ]
 }
